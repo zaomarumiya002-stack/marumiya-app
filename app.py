@@ -32,6 +32,14 @@ def add_today_vline(fig, x, color="#10B981", text="今日", dash="dash"):
                   line=dict(dash=dash, color=color, width=1.5))
     fig.add_annotation(x=x, y=1, yref="paper", yshift=10, text=text,
                         showarrow=False, font=dict(color=color, size=11))
+def bump_data_ver():
+    """データが更新されたときだけ計算キャッシュを新しくする。"""
+    st.session_state["_data_ver"] = st.session_state.get("_data_ver", 0) + 1
+    _ND_MEMO.clear()
+    _PUI_CACHE.clear()
+    _TORI_SORTED.clear()
+    _LBL_CTX.clear()
+    _LBL_ALERT.clear()
 
 def new_id():
     """8桁ID。画面に読み込まれている全シートの既存IDと重複しないことを確認して発行する。"""
@@ -753,6 +761,7 @@ def save_sync(name, df):
                 if _info["removed_rows"]: audit_log("削除", name, _info["removed_rows"])
                 if _info["repaired"]:
                     st.warning(f"⚠️ 保存後の確認で {_info['repaired']} 件の行が一時的に見当たらなくなったため、自動で復元しました。")
+                bump_data_ver()
                 return True
 
             # ② 従来方式（列の追加・IDなしのマスタ等）
@@ -800,6 +809,7 @@ def save_sync(name, df):
         if _protected_new > 0:
             st.info(f"ℹ️ 他の方が追加した {_protected_new} 件のデータが見つかったため、保護して一緒に保存しました。")
         st.success(f"✅ {name} を正常に保存しました。")
+        bump_data_ver()
         return True
     except Exception as e:
         _save_fail(f"🚨 保存処理中にエラーが発生しました（保存されていません）: {str(e)}")
@@ -897,6 +907,7 @@ def app_sync(name, nr, fatal=True):
             st.session_state.setdefault(f"{name}_known_ids", set()).update(nr["ID"].astype(str).tolist())
     except Exception:
         st.session_state.pop(f"{name}_df", None)     # 次の描画でシートから読み直す（登録そのものは完了している）
+    bump_data_ver()
     audit_log("登録", name, [rowdict])
     return True
 
@@ -929,6 +940,7 @@ def reload_all(force=False):
         st.session_state[f"{_s}_known_ids"] = set(_d["ID"].astype(str).tolist()) if isinstance(_d, pd.DataFrame) and "ID" in _d.columns else set()
     st.session_state["_loaded_at"] = datetime.now(JST).strftime("%H:%M:%S")
     st.session_state["_loaded_ts"] = _time.time()
+    bump_data_ver()
     return True
 
 if "_loaded_ts" in st.session_state and _time.time() - st.session_state["_loaded_ts"] > 180:
@@ -1050,8 +1062,9 @@ def _tori_key(df):
 def get_toriatsuki_list(): return sorted(k for k in _tori_key(cdf).unique().tolist() if k) if not cdf.empty else []
 def get_shiten_list(tori): return sorted(x for x in cdf[_tori_key(cdf) == tori]["支店名"].fillna("").astype(str).str.strip().unique().tolist() if x) if not cdf.empty and tori and "支店名" in cdf.columns else []
 
-today = pd.Timestamp(datetime.now(JST).replace(tzinfo=None)).normalize(); dates = pd.date_range(today, today + timedelta(days=60))
-cs = {}; fs = {}
+today = pd.Timestamp(datetime.now(JST).replace(tzinfo=None)).normalize()
+dates = pd.date_range(today, today + timedelta(days=60))
+
 mst_u = mst[mst["製品名"].astype(str).str.strip() != ""].drop_duplicates(subset=["製品名"]) if not mst.empty else pd.DataFrame(
     columns=["大カテゴリ","製品名","初期在庫数","使用資材名","製造登録区分","入数","甲消費数","製造リードタイム日",
              "時間あたり生産量","歩留まり率","リードタイム時間","安全在庫数","段取りグループ"])
@@ -1067,40 +1080,13 @@ for _ext_col, _ext_def in [
         mst[_ext_col] = _ext_def
         mst_u = mst[mst["製品名"].astype(str).str.strip() != ""].drop_duplicates(subset=["製品名"])
 
-_master_names = set(mst_u["製品名"].astype(str).tolist()) if not mst_u.empty else set()
-_order_names = set(odf["製品名"].dropna().astype(str).tolist()) if not odf.empty and "製品名" in odf.columns else set()
-_manu_names = set(mdf["製品名"].dropna().astype(str).tolist()) if not mdf.empty and "製品名" in mdf.columns else set()
-_orphan_names = sorted(n for n in (_order_names | _manu_names) - _master_names if n.strip())
-if _orphan_names:
-    _orphan_rows = pd.DataFrame({"製品名": _orphan_names})
-    _orphan_rows["大カテゴリ"] = "⚠️ マスタ未登録"
-    _orphan_rows["初期在庫数"] = 0
-    _fc_cols = mst_u.columns if not mst_u.empty else _orphan_rows.columns
-    mst_fc = pd.concat([mst_u, _orphan_rows], ignore_index=True).reindex(columns=_fc_cols)
-    if "大カテゴリ" not in mst_fc.columns: mst_fc["大カテゴリ"] = "⚠️ マスタ未登録"
-    if "初期在庫数" not in mst_fc.columns: mst_fc["初期在庫数"] = 0
-    mst_fc["大カテゴリ"] = mst_fc["大カテゴリ"].fillna("⚠️ マスタ未登録")
-    mst_fc["初期在庫数"] = mst_fc["初期在庫数"].fillna(0)
-else:
-    mst_fc = mst_u.copy()
-
-# ─────────────────────────────────────────────
-# 在庫計算・資材計算エンジン
-# ─────────────────────────────────────────────
-TANAOSHI_TAG = "【棚卸確定"  
-ae = pd.DataFrame(columns=["日付", "製品名", "qty", "備考", "登録日時", "src"])
-checkpoints = {}  
+TANAOSHI_TAG = "【棚卸確定"
 
 def _after_checkpoint_mask(df, cp):
     if cp is None: return pd.Series(True, index=df.index)
-    # 棚卸確定はその日1日分の最終値として扱う：同じ日付の出荷・製造は、登録日時の前後に関わらず
-    # 二重に差し引かれないよう除外する。翌日以降は通常どおり自動計算を再開する。
     m = df["日付"] > cp["日付"]
     _pd = cp.get("準備済日")
     if _pd is not None and "src" in df.columns and len(df):
-        # 棚卸の時点で出荷準備を済ませていた受注（棚卸日の翌日〜準備済日、棚卸より前に登録済み）は
-        # 数えた実数にすでに反映されているため、以後の計算では引かない。
-        # 棚卸のあとに新しく登録された受注や、製造は通常どおり反映する。
         _regs = pd.to_datetime(df["登録日時"], errors="coerce")
         _not_adj = ~df["備考"].fillna("").str.contains("【在庫調整|【不良廃棄】|【棚卸確定")
         _prepped = (df["src"] == "o") & (df["日付"] <= _pd) & _not_adj & (_regs.isna() | (_regs <= cp["登録日時"]))
@@ -1116,58 +1102,210 @@ def _floor_carry_balance(base_qty, ev_df):
         if bal < 0: bal = 0
     return bal
 
-if not mst_fc.empty:
-    ev_o = odf[["納品予定日","製品名","ケース数","備考","登録日時"]].copy().rename(columns={"納品予定日":"日付","ケース数":"qty"}) if not odf.empty else pd.DataFrame(columns=["日付","製品名","qty","備考","登録日時"])
-    ev_o["src"] = "o"
-    if not ev_o.empty: ev_o["qty"] = -pd.to_numeric(ev_o["qty"], errors='coerce').fillna(0).abs()
-    vm = mdf[~mdf["備考"].fillna("").str.contains("【在庫非反映】")] if not mdf.empty else pd.DataFrame()
-    ev_m = vm[["製造予定日","製品名","ケース数","備考","登録日時"]].copy().rename(columns={"製造予定日":"日付","ケース数":"qty"}) if not vm.empty else pd.DataFrame(columns=["日付","製品名","qty","備考","登録日時"])
-    ev_m["src"] = "m"
-    if not ev_m.empty: ev_m["qty"] = pd.to_numeric(ev_m["qty"], errors='coerce').fillna(0).abs()
-    ae = pd.concat([ev_o, ev_m], ignore_index=True).dropna(subset=["製品名","日付"])
-    ae["qty"] = pd.to_numeric(ae["qty"], errors="coerce").fillna(0).astype("int64"); ae["備考"] = ae["備考"].fillna("")
-    ae["登録日時"] = pd.to_datetime(ae["登録日時"], errors="coerce")
-    ae["日付"] = pd.to_datetime(ae["日付"], errors="coerce").dt.normalize()   # 時刻付きの日付でも、その日の出荷・製造として集計する
-    ae = ae.dropna(subset=["日付"])
+def _build_calc_engine():
+    _ver = (st.session_state.get("_data_ver", 0), str(today.date()), len(po_df) if isinstance(po_df, pd.DataFrame) else 0)
+    _cached = st.session_state.get("_eng_cache")
+    if _cached and _cached.get("ver") == _ver:
+        return _cached
 
-    _tz_mask = ae["備考"].str.contains(TANAOSHI_TAG, regex=False)
-    if _tz_mask.any():
-        _tz = ae[_tz_mask].copy()
-        _tz["実数"] = _tz["備考"].str.extract(r"棚卸確定:(-?\d+)】").astype(float)
-        _tz["準備済日"] = pd.to_datetime(_tz["備考"].str.extract(r"出荷準備済:(\d{4}-\d{2}-\d{2})")[0], errors="coerce")
-        _tz = _tz.dropna(subset=["実数"]).sort_values(["日付","登録日時"])
-        for p, g in _tz.groupby("製品名"):
-            last = g.iloc[-1]
-            checkpoints[p] = {"日付": last["日付"], "登録日時": last["登録日時"], "実数": to_int(last["実数"]),
-                              "準備済日": (None if pd.isna(last["準備済日"]) else pd.Timestamp(last["準備済日"]).normalize())}
-    ae = ae[~_tz_mask].copy()  
+    _master_names = set(mst_u["製品名"].astype(str).tolist()) if not mst_u.empty else set()
+    _order_names = set(odf["製品名"].dropna().astype(str).tolist()) if not odf.empty and "製品名" in odf.columns else set()
+    _manu_names = set(mdf["製品名"].dropna().astype(str).tolist()) if not mdf.empty and "製品名" in mdf.columns else set()
+    _orphan_names_ = sorted(n for n in (_order_names | _manu_names) - _master_names if n.strip())
+    if _orphan_names_:
+        _orphan_rows = pd.DataFrame({"製品名": _orphan_names_, "大カテゴリ": "⚠️ マスタ未登録", "初期在庫数": 0})
+        _fc_cols = mst_u.columns if not mst_u.empty else _orphan_rows.columns
+        mst_fc_ = pd.concat([mst_u, _orphan_rows], ignore_index=True).reindex(columns=_fc_cols)
+        if "大カテゴリ" not in mst_fc_.columns: mst_fc_["大カテゴリ"] = "⚠️ マスタ未登録"
+        if "初期在庫数" not in mst_fc_.columns: mst_fc_["初期在庫数"] = 0
+        mst_fc_["大カテゴリ"] = mst_fc_["大カテゴリ"].fillna("⚠️ マスタ未登録")
+        mst_fc_["初期在庫数"] = mst_fc_["初期在庫数"].fillna(0)
+    else:
+        mst_fc_ = mst_u.copy()
 
-    ae["qty"] = pd.to_numeric(ae["qty"], errors="coerce").fillna(0).astype("int64")
-    _daily = ae.groupby(["製品名", "日付"], sort=True)["qty"].sum().reset_index()     # 製品×日付ごとの増減（全製品を一括集計）
-    _np_empty = np.array([], dtype="int64"); _pd_empty = pd.Series(dtype=float)
-    _pastd = {k: g["qty"].to_numpy() for k, g in _daily[_daily["日付"] < today].groupby("製品名")}
-    _futd = {k: pd.Series(g["qty"].to_numpy(), index=g["日付"].to_numpy()) for k, g in _daily[_daily["日付"] >= today].groupby("製品名")}
-    _ae_by_prod = {k: g for k, g in ae[ae["製品名"].isin(checkpoints.keys())].groupby("製品名")} if checkpoints and not ae.empty else {}
-    def _reflect(base, arr):
-        """日ごとの増減を順に足し、マイナスになったら0に戻す計算（_floor_carry_balance と同じ結果）を一括で行う。"""
-        b0 = to_int(base)
-        if len(arr) == 0: return b0
-        cum = b0 + np.cumsum(arr.astype("int64"))
-        return int(cum[-1] - min(0, int(cum.min())))
-    for _, r in mst_fc.iterrows():
-        p = r["製品名"]; cp = checkpoints.get(p)
-        if cp:
-            _pae = _ae_by_prod.get(p, ae.iloc[0:0])
-            _after_all = _pae[_after_checkpoint_mask(_pae, cp)]
-            c_s = _floor_carry_balance(cp["実数"], _after_all[_after_all["日付"] < today][["日付","qty"]])
-            _future_ev = _after_all[_after_all["日付"] >= today]
-            pr = _future_ev.groupby("日付")["qty"].sum() if not _future_ev.empty else pd.Series(dtype=float)
+    cs_ = {}; fs_ = {}
+    ae_ = pd.DataFrame(columns=["日付", "製品名", "qty", "備考", "登録日時", "src"])
+    checkpoints_ = {}
+
+    if not mst_fc_.empty:
+        ev_o = odf[["納品予定日","製品名","ケース数","備考","登録日時"]].copy().rename(columns={"納品予定日":"日付","ケース数":"qty"}) if not odf.empty else pd.DataFrame(columns=["日付","製品名","qty","備考","登録日時"])
+        ev_o["src"] = "o"
+        if not ev_o.empty: ev_o["qty"] = -pd.to_numeric(ev_o["qty"], errors='coerce').fillna(0).abs()
+        vm = mdf[~mdf["備考"].fillna("").str.contains("【在庫非反映】")] if not mdf.empty else pd.DataFrame()
+        ev_m = vm[["製造予定日","製品名","ケース数","備考","登録日時"]].copy().rename(columns={"製造予定日":"日付","ケース数":"qty"}) if not vm.empty else pd.DataFrame(columns=["日付","製品名","qty","備考","登録日時"])
+        ev_m["src"] = "m"
+        if not ev_m.empty: ev_m["qty"] = pd.to_numeric(ev_m["qty"], errors='coerce').fillna(0).abs()
+        ae_ = pd.concat([ev_o, ev_m], ignore_index=True).dropna(subset=["製品名","日付"])
+        ae_["qty"] = pd.to_numeric(ae_["qty"], errors="coerce").fillna(0).astype("int64")
+        ae_["備考"] = ae_["備考"].fillna("")
+        ae_["登録日時"] = pd.to_datetime(ae_["登録日時"], errors="coerce")
+        ae_["日付"] = pd.to_datetime(ae_["日付"], errors="coerce").dt.normalize()
+        ae_ = ae_.dropna(subset=["日付"])
+
+        _tz_mask = ae_["備考"].str.contains(TANAOSHI_TAG, regex=False)
+        if _tz_mask.any():
+            _tz = ae_[_tz_mask].copy()
+            _tz["実数"] = _tz["備考"].str.extract(r"棚卸確定:(-?\d+)】").astype(float)
+            _tz["準備済日"] = pd.to_datetime(_tz["備考"].str.extract(r"出荷準備済:(\d{4}-\d{2}-\d{2})")[0], errors="coerce")
+            _tz = _tz.dropna(subset=["実数"]).sort_values(["日付","登録日時"])
+            for p, g in _tz.groupby("製品名"):
+                last = g.iloc[-1]
+                checkpoints_[p] = {"日付": last["日付"], "登録日時": last["登録日時"], "実数": to_int(last["実数"]),
+                                   "準備済日": (None if pd.isna(last["準備済日"]) else pd.Timestamp(last["準備済日"]).normalize())}
+        ae_ = ae_[~_tz_mask].copy()
+
+        _daily = ae_.groupby(["製品名", "日付"], sort=True)["qty"].sum().reset_index()
+        _np_empty = np.array([], dtype="int64"); _pd_empty = pd.Series(dtype=float)
+        _pastd = {k: g["qty"].to_numpy() for k, g in _daily[_daily["日付"] < today].groupby("製品名")}
+        _futd = {k: pd.Series(g["qty"].to_numpy(), index=g["日付"].to_numpy()) for k, g in _daily[_daily["日付"] >= today].groupby("製品名")}
+        _ae_by_prod = {k: g for k, g in ae_[ae_["製品名"].isin(checkpoints_.keys())].groupby("製品名")} if checkpoints_ and not ae_.empty else {}
+
+        def _reflect(base, arr):
+            b0 = to_int(base)
+            if len(arr) == 0: return b0
+            cum = b0 + np.cumsum(arr.astype("int64"))
+            return int(cum[-1] - min(0, int(cum.min())))
+
+        for _, r in mst_fc_.iterrows():
+            p = r["製品名"]; cp = checkpoints_.get(p)
+            if cp:
+                _pae = _ae_by_prod.get(p, ae_.iloc[0:0])
+                _after_all = _pae[_after_checkpoint_mask(_pae, cp)]
+                c_s = _floor_carry_balance(cp["実数"], _after_all[_after_all["日付"] < today][["日付","qty"]])
+                _future_ev = _after_all[_after_all["日付"] >= today]
+                pr = _future_ev.groupby("日付")["qty"].sum() if not _future_ev.empty else pd.Series(dtype=float)
+            else:
+                c_s = _reflect(r.get("初期在庫数", 0), _pastd.get(p, _np_empty))
+                pr = _futd.get(p, _pd_empty)
+            cs_[p] = c_s
+            pc = pr.reindex(dates, fill_value=0).fillna(0).cumsum()
+            fs_[p] = {d: c_s + to_int(pc.get(d, 0)) for d in dates}
+
+    fd_ = 90; pf_ = {}
+    if not mst_u.empty and not odf.empty:
+        _m_info = mst_u.set_index("製品名")[["使用資材名", "製造登録区分", "甲消費数", "製造リードタイム日"]].copy()
+        _m_info["使用資材名"] = _m_info["使用資材名"].fillna("").astype(str).str.strip()
+        _m_info = _m_info[_m_info["使用資材名"] != ""]
+        _odf_dt = pd.to_datetime(odf["納品予定日"], errors="coerce")
+        _end_fd = today + timedelta(days=fd_)
+        _fut_mask = _odf_dt.notna() & (_odf_dt.dt.normalize() >= today) & (_odf_dt <= _end_fd) & odf["製品名"].isin(_m_info.index)
+        if _fut_mask.any():
+            _sub = pd.DataFrame({
+                "pn": odf.loc[_fut_mask, "製品名"].map(_m_info["使用資材名"]),
+                "kbn": odf.loc[_fut_mask, "製品名"].map(_m_info["製造登録区分"]).fillna("ケース").astype(str).str.strip(),
+                "kou": pd.to_numeric(odf.loc[_fut_mask, "製品名"].map(_m_info["甲消費数"]), errors="coerce").fillna(4).clip(lower=1).astype(int),
+                "lt": pd.to_numeric(odf.loc[_fut_mask, "製品名"].map(_m_info["製造リードタイム日"]), errors="coerce").fillna(0).clip(lower=0).astype(int),
+                "q": pd.to_numeric(odf.loc[_fut_mask, "ケース数"], errors="coerce").fillna(0).astype(int),
+                "dt": _odf_dt.loc[_fut_mask].dt.normalize(),
+            })
+            _sub["use_dt"] = (_sub["dt"] - pd.to_timedelta(_sub["lt"], unit="D")).clip(lower=today)
+            _sub["use_qty"] = np.where(_sub["kbn"] == "甲数管理", _sub["q"] * _sub["kou"], _sub["q"])
+            for (_pn, _udt), _uq in _sub.groupby(["pn", "use_dt"])["use_qty"].sum().items():
+                pf_.setdefault(_pn, {})[_udt] = int(_uq)
+
+    open_po_ = {}
+    if "order_purchases_df" in st.session_state and not st.session_state.order_purchases_df.empty:
+        podf = st.session_state.order_purchases_df
+        for _, r in podf[podf["ステータス"].isin(["発注済", "一部納入"])].iterrows():
+            pn = str(r.get("資材名",""))
+            open_po_[pn] = open_po_.get(pn, 0) + max(0, to_int(r.get("発注数", 0)) - to_int(r.get("実際納入数", 0)))
+
+    p_sum_ = {}
+    pk_m_loc = pk_m.copy()
+    if "管理区分" not in pk_m_loc.columns: pk_m_loc["管理区分"] = "定期発注(自動)"
+    if not pk_m_loc.empty:
+        for _, r in pk_m_loc.drop_duplicates(subset=["資材名"]).iterrows():
+            if pd.isna(r["資材名"]) or str(r["資材名"]).strip() == "": continue
+            p_sum_[r["資材名"]] = {
+                "品番":str(r.get("品番","")), "規格":str(r.get("規格","")),
+                "仕入先":str(r.get("仕入先","")), "保管場所":str(r.get("保管場所","")),
+                "単位":str(r.get("単位","")), "期首在庫":to_int(r.get("初期在庫",0)),
+                "発注点":to_int(r.get("発注点",0)), "発注リードタイム":to_int(r.get("発注リードタイム",7)),
+                "管理区分":str(r.get("管理区分","定期発注(自動)")),
+                "入庫":0, "出庫":0, "現在庫":0
+            }
+    for pn in p_sum_.keys(): pf_.setdefault(pn, {})
+
+    past_30_days = today - timedelta(days=30)
+    daily_usage_ = {}; net_change_by_day_ = {}
+    if not pk_l.empty and p_sum_:
+        _l_dt = pd.to_datetime(pk_l["登録日"], errors="coerce") if "登録日" in pk_l.columns else pd.Series(today, index=pk_l.index)
+        try:
+            if _l_dt.dt.tz is not None: _l_dt = _l_dt.dt.tz_localize(None)
+        except Exception:
+            pass
+        _valid = _l_dt.notna() & pk_l["資材名"].astype(str).isin(p_sum_.keys())
+        if _valid.any():
+            _pl = pd.DataFrame({
+                "pn": pk_l.loc[_valid, "資材名"].astype(str),
+                "q": pd.to_numeric(pk_l.loc[_valid, "数量"], errors="coerce").fillna(0).astype(int),
+                "pt": pk_l.loc[_valid, "処理区分"].astype(str),
+                "dt": _l_dt.loc[_valid].dt.normalize(),
+            })
+            _pl["is_in"] = _pl["pt"].str.contains("入庫", regex=False)
+            _pl["is_out"] = _pl["pt"].str.contains("出庫", regex=False) | _pl["pt"].str.contains("連動", regex=False)
+            _pl["net"] = np.where(_pl["is_in"], _pl["q"], np.where(_pl["is_out"], -_pl["q"], 0))
+            for pn_, val_ in _pl[_pl["is_in"]].groupby("pn")["q"].sum().items(): p_sum_[pn_]["入庫"] = int(val_)
+            for pn_, val_ in _pl[_pl["is_out"]].groupby("pn")["q"].sum().items(): p_sum_[pn_]["出庫"] = int(val_)
+            for (pn_, d_), val_ in _pl.groupby(["pn", _pl["dt"].dt.date])["net"].sum().items():
+                net_change_by_day_.setdefault(pn_, {})[d_] = int(val_)
+            _p30 = _pl[(_pl["dt"] >= past_30_days) & _pl["is_out"]]
+            if not _p30.empty:
+                for (pn_, ds_), val_ in _p30.groupby(["pn", _p30["dt"].dt.strftime("%Y-%m-%d")])["q"].sum().items():
+                    daily_usage_.setdefault(pn_, {})[ds_] = int(val_)
+
+    total_usage = {pn: sum(daily_usage_.get(pn, {}).values()) for pn in p_sum_.keys()}
+    total_all = sum(total_usage.values()) or 1
+    sorted_usage = sorted(total_usage.items(), key=lambda x: x[1], reverse=True)
+    abc_rank_ = {}; cum = 0
+    for pn, u in sorted_usage:
+        cum += u
+        ratio = cum / total_all
+        abc_rank_[pn] = "A" if ratio <= 0.7 else ("B" if ratio <= 0.95 else "C")
+
+    for pn, d in p_sum_.items():
+        d["現在庫"] = d["期首在庫"] + d["入庫"] - d["出庫"]
+        d["発注残"] = open_po_.get(pn, 0)
+        du = daily_usage_.get(pn, {})
+        u_arr = [du.get((today - timedelta(days=i)).strftime("%Y-%m-%d"), 0) for i in range(1, 31)]
+        mu = float(np.mean(u_arr)) if u_arr else 0
+        sigma = float(np.std(u_arr)) if u_arr else 0
+        lt = max(1, d["発注リードタイム"] or 7)
+        rk = abc_rank_.get(pn, "C")
+        sf_coef = 2.0 if rk == "A" else (1.65 if rk == "B" else 1.0)
+        d["推奨発注点"] = int(np.ceil((mu * lt) + sf_coef * np.sqrt(lt) * sigma))
+        d["1日平均消費"] = mu
+        d["ABCランク"] = rk
+        future_need = sum(pf_.get(pn, {}).values())
+        d["受注残"] = future_need
+        if d["管理区分"] == "都度発注(受注連動)":
+            d["在庫日数"] = 999
+            d["不足数"] = max(0, future_need - (d["現在庫"] + d["発注残"]))
+            d["状態"] = "🚨 欠品予測" if d["不足数"] > 0 else "✅ 正常"
+            d["アラート色"] = "#FEE2E2" if d["不足数"] > 0 else "#F0FDF4"
         else:
-            c_s = _reflect(r.get("初期在庫数", 0), _pastd.get(p, _np_empty))
-            pr = _futd.get(p, _pd_empty)
-        cs[p] = c_s
-        pc = pr.reindex(dates, fill_value=0).fillna(0).cumsum()
-        fs[p] = {d: c_s + to_int(pc.get(d,0)) for d in dates}
+            d["在庫日数"] = (d["現在庫"] / mu) if mu > 0 else 999
+            if d["現在庫"] < d["発注点"]:
+                d["状態"] = "⚠️ 要発注"
+                d["アラート色"] = "#FEF3C7" if d["現在庫"] > 0 else "#FEE2E2"
+            else:
+                d["状態"] = "✅ 正常"
+                d["アラート色"] = "#FEE2E2" if d["在庫日数"] < 3 else ("#FFFBEB" if d["在庫日数"] < 10 else ("#EFF6FF" if (d["在庫日数"] > 30 and mu > 0) else "#F0FDF4"))
+
+    res = {
+        "ver": _ver, "mst_fc": mst_fc_, "orphan_names": _orphan_names_,
+        "ae": ae_, "checkpoints": checkpoints_, "cs": cs_, "fs": fs_,
+        "pf": pf_, "open_po": open_po_, "p_sum": p_sum_, "pk_m": pk_m_loc,
+        "daily_usage": daily_usage_, "net_change_by_day": net_change_by_day_, "abc_rank": abc_rank_,
+    }
+    st.session_state["_eng_cache"] = res
+    return res
+
+_eng = _build_calc_engine()
+mst_fc = _eng["mst_fc"]; _orphan_names = _eng["orphan_names"]
+ae = _eng["ae"]; checkpoints = _eng["checkpoints"]; cs = _eng["cs"]; fs = _eng["fs"]
+fd = 90; pf = _eng["pf"]; open_po = _eng["open_po"]; p_sum = _eng["p_sum"]; pk_m = _eng["pk_m"]
+daily_usage = _eng["daily_usage"]; net_change_by_day = _eng["net_change_by_day"]; abc_rank = _eng["abc_rank"]
 
 def is_prepared_order(p, dt, reg, note):
     """棚卸時点で出荷準備済みとして数えられた受注か（＝実数に反映済みで、以後は引かない）。"""
@@ -1195,140 +1333,6 @@ def stock_asof(p, asof_date):
         cp = None
     ev = ae[(ae["製品名"] == p) & (ae["日付"] < asof_ts) & _after_checkpoint_mask(ae, cp)]
     return _floor_carry_balance(base_qty, ev[["日付","qty"]])
-
-fd = 90; pf = {}
-if not mst_u.empty and not odf.empty:
-    mpi = mst_u.set_index("製品名")[["使用資材名","製造登録区分","入数","甲消費数","製造リードタイム日"]].to_dict('index')
-    _odf_dt = pd.to_datetime(odf["納品予定日"], errors="coerce")
-    _odf_fut = odf[_odf_dt.notna() & (_odf_dt.dt.date >= jst_today()) & (_odf_dt <= today + timedelta(days=fd))]
-    for _, r in _odf_fut.iterrows():
-        p, q, dt = str(r.get("製品名","")), to_int(r.get("ケース数",0)), pd.to_datetime(r.get("納品予定日"),errors="coerce")
-        if pd.isna(dt) or dt.date()<jst_today() or dt>today+timedelta(days=fd) or p not in mpi: continue
-        pn = str(mpi[p].get("使用資材名",""))
-        kbn = str(mpi[p].get("製造登録区分","ケース")).strip()
-        nyu = max(1, to_int(mpi[p].get("入数",10)))
-        kou = max(1, to_int(mpi[p].get("甲消費数",4)))
-        mfg_lt = max(0, to_int(mpi[p].get("製造リードタイム日",0)))
-        use_dt = max(today, (dt - timedelta(days=mfg_lt)).normalize())
-        if pn:
-            # ケース数は登録時に換算済み（1ケース＝ダンボール1箱）なので再換算しない。
-            # ただし「甲数管理」の製品は、保存されている数が甲数なので 甲数 × 甲消費数 ＝ 資材枚数。
-            use_qty = to_int(q * kou) if kbn == "甲数管理" else q
-            pf.setdefault(pn, {})[use_dt] = pf.get(pn,{}).get(use_dt,0) + use_qty
-
-open_po = {}
-if "order_purchases_df" in st.session_state and not st.session_state.order_purchases_df.empty:
-    podf = st.session_state.order_purchases_df
-    for _, r in podf[podf["ステータス"].isin(["発注済", "一部納入"])].iterrows():
-        pn = str(r.get("資材名",""))
-        o_qty = to_int(r.get("発注数", 0))
-        a_qty = to_int(r.get("実際納入数", 0))
-        open_po[pn] = open_po.get(pn, 0) + max(0, o_qty - a_qty)
-
-p_sum = {}
-pk_m = pk_m.copy()  
-if "管理区分" not in pk_m.columns: pk_m["管理区分"] = "定期発注(自動)"
-if not pk_m.empty:
-    for _, r in pk_m.drop_duplicates(subset=["資材名"]).iterrows():
-        if pd.isna(r["資材名"]) or str(r["資材名"]).strip() == "": continue
-        p_sum[r["資材名"]] = {
-            "品番":str(r.get("品番","")), "規格":str(r.get("規格","")), 
-            "仕入先":str(r.get("仕入先","")), "保管場所":str(r.get("保管場所","")), 
-            "単位":str(r.get("単位","")), "期首在庫":to_int(r.get("初期在庫",0)), 
-            "発注点":to_int(r.get("発注点",0)), "発注リードタイム":to_int(r.get("発注リードタイム",7)),
-            "管理区分":str(r.get("管理区分","定期発注(自動)")),
-            "入庫":0, "出庫":0, "現在庫":0
-        }
-
-for pn in p_sum.keys(): pf.setdefault(pn, {})
-
-past_30_days = today - timedelta(days=30)
-daily_usage = {}
-net_change_by_day = {} 
-
-if not pk_l.empty:
-    _pk_dts = pd.to_datetime(pk_l["登録日"], errors="coerce") if "登録日" in pk_l.columns else pd.Series([today] * len(pk_l), index=pk_l.index)
-    for dt, _pn0, _q0, _pt0 in zip(_pk_dts, pk_l["資材名"], pk_l["数量"], pk_l["処理区分"]):
-        if pd.isna(dt): continue
-        if dt.tz is not None: dt = dt.tz_localize(None)
-        
-        pn = str(_pn0)
-        q = to_int(_q0)
-        pt = str(_pt0)
-        
-        if pn in p_sum:
-            if "入庫" in pt:
-                p_sum[pn]["入庫"] += q
-                net_chg = q
-            elif "出庫" in pt or "連動" in pt:
-                p_sum[pn]["出庫"] += q
-                net_chg = -q
-            else:
-                net_chg = 0
-                
-            d_norm = dt.normalize().date()
-            net_change_by_day.setdefault(pn, {})
-            net_change_by_day[pn].setdefault(d_norm, 0)
-            net_change_by_day[pn][d_norm] += net_chg
-            
-            if dt >= past_30_days:
-                if "出庫" in pt or "連動" in pt:
-                    d_str = dt.normalize().strftime("%Y-%m-%d")
-                    daily_usage.setdefault(pn, {}).setdefault(d_str, 0)
-                    daily_usage[pn][d_str] += q
-
-total_usage = {pn: sum(daily_usage.get(pn, {}).values()) for pn in p_sum.keys()}
-total_all = sum(total_usage.values()) or 1
-sorted_usage = sorted(total_usage.items(), key=lambda x: x[1], reverse=True)
-abc_rank = {}; cum = 0
-for pn, u in sorted_usage:
-    cum += u
-    ratio = cum / total_all
-    if ratio <= 0.7: abc_rank[pn] = "A"
-    elif ratio <= 0.95: abc_rank[pn] = "B"
-    else: abc_rank[pn] = "C"
-
-for pn, d in p_sum.items():
-    d["現在庫"] = d.get("期首在庫", 0) + d.get("入庫", 0) - d.get("出庫", 0)
-    d["発注残"] = open_po.get(pn, 0)
-    
-    du = daily_usage.get(pn, {})
-    u_arr = [du.get((today - timedelta(days=i)).strftime("%Y-%m-%d"), 0) for i in range(1, 31)]
-    mu = float(np.mean(u_arr)) if u_arr else 0
-    sigma = float(np.std(u_arr)) if u_arr else 0
-    lt = max(1, d.get("発注リードタイム", 7))
-    rk = abc_rank.get(pn, "C")
-    sf_coef = 2.0 if rk == "A" else (1.65 if rk == "B" else 1.0)
-    
-    safe_stock = sf_coef * np.sqrt(lt) * sigma
-    rec_pt = (mu * lt) + safe_stock
-    d["推奨発注点"] = int(np.ceil(rec_pt))
-    d["1日平均消費"] = mu
-    d["ABCランク"] = rk
-    
-    future_need = sum(pf.get(pn, {}).values())
-    d["受注残"] = future_need
-    
-    if d.get("管理区分", "") == "都度発注(受注連動)":
-        d["在庫日数"] = 999
-        d["不足数"] = max(0, future_need - (d.get("現在庫", 0) + d.get("発注残", 0)))
-        if d.get("不足数", 0) > 0:
-            d["状態"] = "🚨 欠品予測"
-            d["アラート色"] = "#FEE2E2"
-        else:
-            d["状態"] = "✅ 正常"
-            d["アラート色"] = "#F0FDF4"
-    else:
-        d["在庫日数"] = (d.get("現在庫", 0) / mu) if mu > 0 else 999
-        if d.get("現在庫", 0) < d.get("発注点", 0):
-            d["状態"] = "⚠️ 要発注"
-            d["アラート色"] = "#FEF3C7" if d.get("現在庫", 0) > 0 else "#FEE2E2"
-        else:
-            d["状態"] = "✅ 正常"
-            if d.get("在庫日数", 999) < 3: d["アラート色"] = "#FEE2E2"
-            elif d.get("在庫日数", 999) < 10: d["アラート色"] = "#FFFBEB"
-            elif d.get("在庫日数", 999) > 30 and mu > 0: d["アラート色"] = "#EFF6FF"
-            else: d["アラート色"] = "#F0FDF4"
 
 def ship_changes(before, after):
     """消込・賞味期限1〜3・ロットの変更点を {ID: {列: 新しい値}} で返す。"""
@@ -2549,6 +2553,7 @@ elif pg == "📦 資材・入出庫":
                 st.cache_data.clear()
                 st.session_state.order_purchases_df = df
                 st.session_state.po_df_loaded = True
+                bump_data_ver()
                 return True
             except Exception as e:
                 return _save_fail(f"🚨 資材発注の保存エラー（保存されていません）: {e}")
