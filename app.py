@@ -1293,7 +1293,7 @@ def stock_asof(p, asof_date):
         cp = None
     ev = ae[(ae["製品名"] == p) & (ae["日付"] < asof_ts) & _after_checkpoint_mask(ae, cp)]
     return _floor_carry_balance(base_qty, ev[["日付","qty"]])
-    def ship_changes(before, after):
+def ship_changes(before, after):
     isna = lambda v: v is None or (not isinstance(v, str) and pd.isna(v))
     nd = lambda v: None if isna(v) else pd.Timestamp(v).date()
     nl = lambda v: "" if isna(v) else str(v).strip()
