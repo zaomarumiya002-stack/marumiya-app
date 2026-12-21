@@ -964,7 +964,7 @@ def show_flash_inline(placeholder=None):
 
 def show_flash():
     pass
-    odf = st.session_state.orders_df; mdf = st.session_state.manufactures_df; mst = st.session_state.master_df; cdf = st.session_state.customers_df
+odf = st.session_state.orders_df; mdf = st.session_state.manufactures_df; mst = st.session_state.master_df; cdf = st.session_state.customers_df
 pk_m = st.session_state.packaging_master_df; pk_l = st.session_state.packaging_logs_df; sh_m = st.session_state.shipping_master_df; sp_s = st.session_state.special_schedule_df; lr_s = st.session_state.label_rules_df
 po_df = st.session_state.order_purchases_df
 
