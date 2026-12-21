@@ -35,11 +35,10 @@ def add_today_vline(fig, x, color="#10B981", text="今日", dash="dash"):
 def bump_data_ver():
     """データが更新されたときだけ計算キャッシュを新しくする。"""
     st.session_state["_data_ver"] = st.session_state.get("_data_ver", 0) + 1
-    _ND_MEMO.clear()
-    _PUI_CACHE.clear()
-    _TORI_SORTED.clear()
-    _LBL_CTX.clear()
-    _LBL_ALERT.clear()
+    for _cname in ("_ND_MEMO", "_PUI_CACHE", "_TORI_SORTED", "_LBL_CTX", "_LBL_ALERT"):
+        _cobj = globals().get(_cname)
+        if _cobj is not None:
+            _cobj.clear()
 
 def new_id():
     """8桁ID。画面に読み込まれている全シートの既存IDと重複しないことを確認して発行する。"""
