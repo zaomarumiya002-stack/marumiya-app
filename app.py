@@ -30,6 +30,7 @@ import unicodedata
 def bump_data_ver():
     """データが更新されたときだけ計算キャッシュを新しくする。"""
     st.session_state["_data_ver"] = st.session_state.get("_data_ver", 0) + 1
+    st.session_state.pop("_raw_prev", None)
     for _cname in ("_ND_MEMO", "_PUI_CACHE", "_TORI_SORTED", "_LBL_CTX", "_LBL_ALERT"):
         _cobj = globals().get(_cname)
         if _cobj is not None:
@@ -41,6 +42,16 @@ def rerun_app():
         st.rerun(scope="app")
     except TypeError:
         st.rerun()
+
+def rerun_here():
+    """今いるエリア(fragment)だけを再実行する。できない場合は画面全体。"""
+    try:
+        st.rerun(scope="fragment")
+    except (TypeError, st.errors.StreamlitAPIException):
+        st.rerun()
+
+def _as_bool(v):
+    return str(v).strip().upper() == "TRUE"
 
 def add_today_vline(fig, x, color="#10B981", text="今日", dash="dash"):
     fig.add_shape(type="line", x0=x, x1=x, y0=0, y1=1, yref="paper",
@@ -155,9 +166,16 @@ def make_excel_bytes(df, sheet_name="Sheet1"):
     except Exception:
         return None
 
+@st.cache_data(show_spinner=False, max_entries=32, ttl=600)
+def _excel_bytes_cached(df, sheet_name):
+    return make_excel_bytes(df, sheet_name=sheet_name)
+
 def excel_or_csv_download(df, base_filename, sheet_name="Sheet1", key=None, use_container_width=False, label_excel="📥 Excel出力（見やすい形式）", type_="secondary"):
     _big = len(df) > 3000
-    _xlsx = None if _big else make_excel_bytes(df, sheet_name=sheet_name)
+    _xlsx = None
+    if not _big:
+        try: _xlsx = _excel_bytes_cached(df, sheet_name)
+        except Exception: _xlsx = make_excel_bytes(df, sheet_name=sheet_name)
     if _xlsx is not None:
         st.download_button(label_excel, data=_xlsx, file_name=f"{base_filename}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key=key, use_container_width=use_container_width, type=type_)
     else:
@@ -872,7 +890,13 @@ def app_sync(name, nr, fatal=True):
         rowdict = {k: ("" if pd.isna(v) else str(v)) for k, v in nr.iloc[0].to_dict().items()}
     try:
         st.cache_data.clear()
-        st.session_state[f"{name}_df"] = pd.concat([st.session_state[f"{name}_df"], nr], ignore_index=True)
+        _cur = st.session_state[f"{name}_df"]
+        _row = nr.copy()
+        for _c in _cur.columns:
+            if _c in _row.columns: continue
+            if pd.api.types.is_bool_dtype(_cur[_c]): _row[_c] = False
+            elif pd.api.types.is_object_dtype(_cur[_c]) or pd.api.types.is_string_dtype(_cur[_c]): _row[_c] = ""
+        st.session_state[f"{name}_df"] = pd.concat([_cur, _row], ignore_index=True)
         if "ID" in nr.columns:
             st.session_state.setdefault(f"{name}_known_ids", set()).update(nr["ID"].astype(str).tolist())
     except Exception:
@@ -900,14 +924,18 @@ def reload_all(force=False):
         st.session_state["_loaded_ts"] = _time.time() - 120
         st.session_state["_reload_failed"] = True
         return False
-    _LOAD_WARNINGS.clear()
-    for _s in _ALL_SHEETS:
+    prev = st.session_state.get("_raw_prev") or {}
+    changed = [_s for _s in _ALL_SHEETS
+               if f"{_s}_df" not in st.session_state or _s not in prev or _s in _LOAD_WARNINGS or prev[_s] != raw.get(_s, [])]
+    for _s in changed:
+        _LOAD_WARNINGS.pop(_s, None)
         _d = _parse_sheet(_s, raw.get(_s, []))
         st.session_state[f"{_s}_df"] = _d
         st.session_state[f"{_s}_known_ids"] = set(_d["ID"].astype(str).tolist()) if isinstance(_d, pd.DataFrame) and "ID" in _d.columns else set()
     st.session_state["_loaded_at"] = datetime.now(JST).strftime("%H:%M:%S")
     st.session_state["_loaded_ts"] = _time.time()
-    bump_data_ver()
+    if changed: bump_data_ver()
+    st.session_state["_raw_prev"] = raw
     return True
 
 if "_loaded_ts" in st.session_state and _time.time() - st.session_state["_loaded_ts"] > 180:
@@ -1139,8 +1167,11 @@ def _build_calc_engine():
                 c_s = _reflect(r.get("初期在庫数", 0), _pastd.get(p, _np_empty))
                 pr = _futd.get(p, _pd_empty)
             cs_[p] = c_s
-            pc = pr.reindex(dates, fill_value=0).fillna(0).cumsum()
-            fs_[p] = {d: c_s + to_int(pc.get(d, 0)) for d in dates}
+            if len(pr) == 0:
+                fs_[p] = dict.fromkeys(dates, c_s)
+            else:
+                pc = pr.reindex(dates, fill_value=0).fillna(0).cumsum().to_numpy().astype("int64")
+                fs_[p] = dict(zip(dates, (c_s + pc).tolist()))
 
     fd_ = 90; pf_ = {}
     if not mst_u.empty and not odf.empty:
@@ -1372,7 +1403,7 @@ def label_attach(d):
     memo = {k: _label_lookup(k[0], k[1]) for k in set(keys)}
     d["ラベル要"] = [memo[k][0] for k in keys]; d["ラベル根拠"] = [memo[k][1] for k in keys]; d["ラベルメモ"] = [memo[k][2] for k in keys]
     if "日付未定フラグ" in d.columns: d.loc[d["日付未定フラグ"].astype(bool), "ラベル要"] = False
-    d["ラベル発行済"] = d["ラベル発行済"].astype(bool) if "ラベル発行済" in d.columns else False
+    d["ラベル発行済"] = d["ラベル発行済"].map(_as_bool).astype(bool) if "ラベル発行済" in d.columns else False
     return d
 
 def label_base_dates(d):
@@ -1420,7 +1451,9 @@ def batch_toggle_label_issued(updates, work_date=None, work_memo=""):
     try:
         with get_write_lock():
             ws = get_ws("orders")
-            hdr = ws.row_values(1)
+            _norm = lambda h: str(h).strip().replace(" ", "").replace("　", "")
+            _got = ws.batch_get(["1:1", "A:A"])
+            hdr = [_norm(h) for h in (_got[0][0] if _got[0] else [])]
             if "ID" not in hdr:
                 return False, "受注シートの見出しを読めませんでした。"
             if "ラベル発行済" not in hdr:
@@ -1430,23 +1463,25 @@ def batch_toggle_label_issued(updates, work_date=None, work_memo=""):
                 ws.update(values=[["ラベル発行済"]], range_name=rowcol_to_a1(1, len(hdr) + 1))
                 hdr = list(hdr) + ["ラベル発行済"]
             lc = hdr.index("ラベル発行済") + 1
-            ids = ws.col_values(hdr.index("ID") + 1)
-            id_to_row = {}
+            if hdr[0] == "ID":
+                ids = [r[0] if r else "" for r in _got[1]]
+            else:
+                ids = ws.col_values(hdr.index("ID") + 1)
+            id_to_rows = {}
             for idx_, val_ in enumerate(ids[1:], start=2):
                 s_ = str(val_).strip()
-                if s_ and s_ not in id_to_row:
-                    id_to_row[s_] = idx_
+                if s_: id_to_rows.setdefault(s_, []).append(idx_)
             reqs = []
             missing = []
             applied = {}
             for oid, val in updates.items():
                 soid = str(oid).strip()
-                row = id_to_row.get(soid)
-                if not row:
+                rows_ = id_to_rows.get(soid)
+                if not rows_:
                     missing.append(soid)
                     continue
                 want = "TRUE" if bool(val) else "FALSE"
-                reqs.append({"range": rowcol_to_a1(row, lc), "values": [[want]]})
+                reqs.extend({"range": rowcol_to_a1(row, lc), "values": [[want]]} for row in rows_)
                 applied[soid] = bool(val)
             if not reqs:
                 return False, "対象の受注がシート上に見つかりません。サイドバーの「再読込」を押してからやり直してください。"
@@ -1474,6 +1509,8 @@ def batch_toggle_label_issued(updates, work_date=None, work_memo=""):
         if _log_rows:
             audit_log("ラベル記録", "orders", _log_rows)
         st.cache_data.clear()
+        st.session_state.pop("_raw_prev", None)
+        st.session_state.setdefault("_lbl_recent", set()).update(applied)
         _LBL_ALERT.clear(); _LBL_CTX.clear()
         if missing:
             return True, f"{len(applied)}件更新しました（{len(missing)}件はシート上に見つからずスキップ）。"
@@ -1503,11 +1540,13 @@ with st.sidebar:
     st.markdown(f'<div style="margin:8px 0 12px; background:rgba(255,255,255,0.07); border-radius:8px; padding:10px 14px;"><div style="font-size:12px; color:#94A3B8; margin-bottom:4px;">本日状況</div><div style="display:flex; gap:12px;"><div><span style="font-size:20px; font-weight:900; color:#60A5FA;">{toc}</span><span style="font-size:11px; color:#94A3B8;"> 出荷</span></div><div><span style="font-size:20px; font-weight:900; color:#F87171;">{scnt}</span><span style="font-size:11px; color:#94A3B8;"> 欠品予測</span></div></div></div><div style="height:1px; background:rgba(255,255,255,0.1); margin:0 0 10px;"></div>', unsafe_allow_html=True)
     
     menus = ["📋 受注登録","🏭 製造登録","🚚 出荷・発送管理","📦 資材・入出庫","📑 登録一覧","📊 在庫・スケジュール","⭐ 特注・チャータースケジュール","📈 経営・分析ダッシュボード","⚙️ マスタ・分析"]
+    def _go_page(m):
+        st.session_state.current_page = m; st.session_state.drill_product = None
+        st.session_state.pop("_lbl_recent", None)
+        refresh_if_stale(90)
     for m in menus:
-        if st.button(m, use_container_width=True, type="primary" if st.session_state.current_page == m else "secondary"):
-            st.session_state.current_page = m; st.session_state.drill_product = None
-            refresh_if_stale(45)
-            st.rerun()
+        st.button(m, use_container_width=True, type="primary" if st.session_state.current_page == m else "secondary",
+                  on_click=_go_page, args=(m,))
 
     st.markdown("<div style='height:1px; background:rgba(255,255,255,0.1); margin:14px 0 10px;'></div>", unsafe_allow_html=True)
     st.caption(f"🕒 最終読込: {st.session_state.get('_loaded_at','-')}")
@@ -1942,6 +1981,7 @@ elif pg == "🚚 出荷・発送管理":
             if _smode.startswith("📅"):
                 _drng = st.date_input("発送予定日の範囲", value=(jst_today(), jst_today() + timedelta(days=14)), key="ship_lbl_rng")
 
+            _recent = st.session_state.get("_lbl_recent", set())
             _base = exclude_adjust(odf_s) if not odf_s.empty else pd.DataFrame()
             if not _base.empty and "不良廃棄フラグ" in _base.columns:
                 _base = _base[_base["不良廃棄フラグ"] == False]
@@ -1954,20 +1994,22 @@ elif pg == "🚚 出荷・発送管理":
                     _nd = pd.to_datetime(_base["納品予定日"], errors="coerce").dt.normalize()
                     _base = _base[_nd.notna()].copy()
                     _nd = _nd[_base.index]
+                    _kept = _base["ID"].astype(str).isin(_recent)
+                    _todo = ~_base["ラベル発行済"] | _kept
                     if _smode.startswith("🔥"):
-                        _base = _base[(~_base["ラベル発行済"]) & (_nd >= _t0 - pd.Timedelta(days=14)) & (_nd <= _t0 + pd.Timedelta(days=7))]
+                        _base = _base[_todo & (_nd >= _t0 - pd.Timedelta(days=14)) & (_nd <= _t0 + pd.Timedelta(days=7))]
                     elif _smode.startswith("📅"):
                         if isinstance(_drng, (tuple, list)) and len(_drng) == 2:
-                            _base = _base[(~_base["ラベル発行済"]) & (_nd >= pd.Timestamp(_drng[0])) & (_nd <= pd.Timestamp(_drng[1]))]
+                            _base = _base[_todo & (_nd >= pd.Timestamp(_drng[0])) & (_nd <= pd.Timestamp(_drng[1]))]
                         else:
-                            _base = _base[~_base["ラベル発行済"]]
+                            _base = _base[_todo]
                     elif _smode.startswith("📆"):
-                        _base = _base[(~_base["ラベル発行済"]) & (_nd >= _t0 - pd.Timedelta(days=30))]
+                        _base = _base[_todo & (_nd >= _t0 - pd.Timedelta(days=30))]
                     else:
-                        _base = _base[(_base["ラベル発行済"]) & (_nd >= _t0 - pd.Timedelta(days=30))]
+                        _base = _base[(_base["ラベル発行済"] | _kept) & (_nd >= _t0 - pd.Timedelta(days=30))]
 
             _fc1, _fc2 = st.columns([2, 2])
-            _cust_opts = sorted(_base["顧客名"].astype(str).str.strip().unique().tolist()) if not _base.empty else []
+            _cust_opts = sorted(set(_base["顧客名"].astype(str).str.strip() if not _base.empty else []) | set(st.session_state.get("ship_lbl_custs", [])))
             _sel_custs = _fc1.multiselect("👤 顧客で簡単絞り込み（複数可）", options=_cust_opts, key="ship_lbl_custs")
             _kw = _fc2.text_input("🔍 製品名・ラベルメモ検索", placeholder="一部を入力...", key="ship_lbl_kw")
             if _sel_custs and not _base.empty:
@@ -2005,14 +2047,19 @@ elif pg == "🚚 出荷・発送管理":
 
                 _ba1, _ba2, _ba3 = st.columns([2, 1.5, 1.5])
                 _ba1.markdown(f"表示中：**{len(_tbl)}件**")
+                _n_kept = int(_tbl["ID"].isin(_recent).sum())
+                if _n_kept:
+                    st.caption(f"今処理した {_n_kept}件は、取り消せるように一覧に残しています。")
+                    if st.button("🧹 処理済みを一覧から外す", key="ship_lbl_clear_recent"):
+                        st.session_state.pop("_lbl_recent", None); rerun_here()
                 if _ba2.button("☑️ 表示中をすべて選択", use_container_width=True, key="ship_lbl_all_on"):
                     st.session_state["_ship_lbl_preset"] = True
                     st.session_state["_ship_lbl_ver"] = _ver + 1
-                    st.rerun()
+                    rerun_here()
                 if _ba3.button("⬜ 選択をすべて解除", use_container_width=True, key="ship_lbl_all_off"):
                     st.session_state["_ship_lbl_preset"] = False
                     st.session_state["_ship_lbl_ver"] = _ver + 1
-                    st.rerun()
+                    rerun_here()
 
                 _ed = st.data_editor(
                     _tbl_ed_in, hide_index=True, use_container_width=True,
@@ -2043,7 +2090,7 @@ elif pg == "🚚 出荷・発送管理":
                         flash("success", f"✅ {res}件のラベル貼付を記録しました（貼付日:{_wdate}）。特注カレンダー・日次消込にも反映済みです。")
                     else:
                         flash("error", f"⚠️ {res}")
-                    st.rerun()
+                    rerun_here()
 
             with st.expander("📜 最近のラベル貼付・更新記録を見る"):
                 if st.button("🔄 貼付記録を読み込む", key="ship_lbl_load_logs"):
@@ -3534,6 +3581,12 @@ elif pg == "⭐ 特注・チャータースケジュール":
             } for x in non_lbl_items])
             st.dataframe(_nl_df, hide_index=True, use_container_width=True)
 
+    def _cal_toggle_label(order_id, new_value, name):
+        ok, msg = toggle_label_issued(order_id, new_value)
+        if ok: flash("success", f'✅ ラベルを{"発行済にしました" if new_value else "未発行に戻しました"}：{name}')
+        else: flash("error", f"⚠️ {msg}")
+        refresh_if_stale(180)
+
     @st.fragment
     def _render_special_schedule_page():
         _LBL_CTX.clear(); _LBL_ALERT.clear()
@@ -3563,18 +3616,15 @@ elif pg == "⭐ 特注・チャータースケジュール":
             _res = pd.concat([spo_text, spo_mst], ignore_index=True).drop_duplicates(subset="ID") if not spo_text.empty or not spo_mst.empty else pd.DataFrame()
             if not _res.empty and "ケース数" in _res.columns:
                 _res["ケース数"] = _res["ケース数"].apply(to_int)
-            def _sp_kind(row):
-                txt = str(row.get("備考",""))
-                has_t = "特注" in txt; has_c = "チャーター便" in txt
-                if not has_t and not has_c and not _mst_sp.empty:
-                    mrow = _mst_sp[_mst_sp["製品名"]==row.get("製品名")]
-                    if not mrow.empty:
-                        has_t = bool(mrow.iloc[0]["特注フラグ"]); has_c = bool(mrow.iloc[0]["チャーターフラグ"])
-                if has_t and has_c: return "特注+チャーター便"
-                if has_c: return "チャーター便"
-                return "特注"
             if not _res.empty:
-                _res["種別"] = _res.apply(_sp_kind, axis=1)
+                _txt = _res["備考"].fillna("").astype(str)
+                _has_t = _txt.str.contains("特注", regex=False); _has_c = _txt.str.contains("チャーター便", regex=False)
+                if not _mst_sp.empty:
+                    _fl = _mst_sp.set_index("製品名")
+                    _none = ~_has_t & ~_has_c
+                    _has_t = _has_t | (_none & _res["製品名"].isin(_fl.index[_fl["特注フラグ"] == True]))
+                    _has_c = _has_c | (_none & _res["製品名"].isin(_fl.index[_fl["チャーターフラグ"] == True]))
+                _res["種別"] = np.select([_has_t & _has_c, _has_c], ["特注+チャーター便", "チャーター便"], default="特注")
             return _res
 
         def _stock_status(pn, d):
@@ -3696,7 +3746,7 @@ elif pg == "⭐ 特注・チャータースケジュール":
             if _show4: ms = ms[ms["顧客名"].isin(_show4)]
             if _hide4: ms = ms[~ms["顧客名"].isin(_hide4)]
             if _only_lbl: ms = ms[ms["ラベル要"]]
-            if _only_un: ms = ms[ms["ラベル要"] & ~ms["ラベル発行済"]]
+            if _only_un: ms = ms[ms["ラベル要"] & (~ms["ラベル発行済"].astype(bool) | ms["ID"].astype(str).isin(st.session_state.get("_lbl_recent", set())))]
             ms["在庫状況"] = ms.apply(lambda r: _stock_status(r["製品名"], r.get("納品予定日")), axis=1) if not ms.empty else []
             _by_day = {}
             for _, r_ in ms.sort_values(["日付", "顧客名", "製品名"], kind="stable").iterrows():
@@ -3778,7 +3828,7 @@ elif pg == "⭐ 特注・チャータースケジュール":
                                 _day_key = f"cal_day_today_{d_.day}" if _is_today else f"cal_day_{d_.day}"
                                 with _kbox(border=True, key=_day_key):
                                     _day_items = _by_day.get(pd.Timestamp(d_), [])
-                                    _day_sorted = sorted(_day_items, key=lambda x: (0 if (x["要"] and not x["済"]) else (1 if not x["要"] else 2), 0 if x["欠品"] else 1))
+                                    _day_sorted = sorted(_day_items, key=lambda x: (0 if x["要"] else 1, 0 if x["欠品"] else 1))
                                     _n_tot = len(_day_sorted)
                                     _n_un = sum(1 for x in _day_sorted if x["要"] and not x["済"])
                                     _badge = f"未{_n_un}/全{_n_tot}" if _n_un > 0 else (f"✅{_n_tot}" if _n_tot > 0 else "")
@@ -3824,10 +3874,9 @@ elif pg == "⭐ 特注・チャータースケジュール":
                                                 lbl = f'✅{ic_} ~~{_mdesc(_cust_clean)}~~  \n~~{_mdesc(_prod_clean)} {_qty_txt}~~'
                                             else:
                                                 lbl = f'🏷️{_warn_ic}{ic_} {_mdesc(_cust_clean)}  \n**{_mdesc(_prod_clean)} {_qty_txt}**'
-                                            if st.button(lbl, key=f"lblbtn_{_eid}", type=("secondary" if e_["済"] else "primary"), use_container_width=True, help=tip + "\n（クリックで 発行済 ⇄ 未発行）"):
-                                                ok, msg = toggle_label_issued(e_["id"], not e_["済"])
-                                                flash("success" if ok else "error", (f'✅ ラベルを{"未発行に戻しました" if e_["済"] else "発行済にしました"}：{e_["顧客"]}｜{e_["製品"]}' if ok else f"⚠️ {msg}"))
-                                                st.rerun()
+                                            st.button(lbl, key=f"lblbtn_{_eid}", type=("secondary" if e_["済"] else "primary"), use_container_width=True,
+                                                      help=tip + "\n（クリックで 発行済 ⇄ 未発行）",
+                                                      on_click=_cal_toggle_label, args=(_eid, not e_["済"], f'{e_["顧客"]}｜{e_["製品"]}'))
                                         else:
                                             bg, bd = ("#FEE2E2", "#DC2626") if e_["欠品"] else _kcol.get(e_["種別"], ("#EDE9FE", "#7C3AED"))
                                             st.markdown(
@@ -3839,8 +3888,10 @@ elif pg == "⭐ 特注・チャータースケジュール":
 
                                     if _n_tot > _lim_n:
                                         _extra_n = _n_tot - _lim_n
+                                        _hid_un = sum(1 for x in _day_sorted[_lim_n:] if x["要"] and not x["済"])
+                                        _more_txt = f"📋 他 {_extra_n}件（全{_n_tot}件）" + (f"・未発行{_hid_un}" if _hid_un else "")
                                         with _kbox(key=f"cal_more_{d_.day}"):
-                                            if st.button(f"📋 他 {_extra_n}件（全{_n_tot}件）", key=f"cal_more_btn_{d_.isoformat()}", use_container_width=True, help="クリックしてこの日の全件を表示・一括消込"):
+                                            if st.button(_more_txt, key=f"cal_more_btn_{d_.isoformat()}", use_container_width=True, help="クリックしてこの日の全件を表示・一括消込"):
                                                 _open_cal_day_dialog(format_date_jp(d_), _day_sorted)
 
                 st.markdown('<div style="font-size:12px;margin-top:8px;line-height:1.8;">'
@@ -3864,10 +3915,11 @@ elif pg == "⭐ 特注・チャータースケジュール":
             st.markdown('<div class="info-tip">💡 ラベル発行が必要な受注の確認・消込を行います。チェックを入れて<b>「💾 チェック変更を保存」</b>を押すと、1回の通信でまとめてスプレッドシートに反映され、月間カレンダー・出荷管理にも即座に反映されます。</div>', unsafe_allow_html=True)
             _u_mode = st.radio(
                 "表示対象",
-                [f"🚨 要発行（期限到来・未発行 {_n_al}件）", "📅 今後の予定含む未発行すべて", "✅ 発行済（取消・確認用）"],
+                ["🚨 要発行（期限到来・未発行）", "📅 今後の予定含む未発行すべて", "✅ 発行済（取消・確認用）"],
                 horizontal=True,
                 key="sp_lbl_mode",
             )
+            _recent = st.session_state.get("_lbl_recent", set())
             _uc1, _uc2 = st.columns([2, 2])
             _u_kw = _uc1.text_input("🔍 顧客・製品・メモ検索", placeholder="一部を入力...", key="sp_lbl_kw")
             _use_dt = _uc2.checkbox("📅 納品予定日で絞り込む", value=False, key="sp_lbl_use_dt")
@@ -3887,12 +3939,14 @@ elif pg == "⭐ 特注・チャータースケジュール":
                     _base = _base[_base["ラベル要"]].copy()
                     if not _base.empty:
                         _base["基準日"] = label_base_dates(_base)
+                        _kept = _base["ID"].astype(str).isin(_recent)
+                        _todo = ~_base["ラベル発行済"] | _kept
                         if _u_mode.startswith("🚨"):
-                            _base = _base[(~_base["ラベル発行済"]) & _base["基準日"].notna() & ((_base["基準日"] - pd.Timedelta(days=LABEL_ALERT_LEAD_DAYS)) <= _t0)]
+                            _base = _base[_todo & _base["基準日"].notna() & ((_base["基準日"] - pd.Timedelta(days=LABEL_ALERT_LEAD_DAYS)) <= _t0)]
                         elif _u_mode.startswith("📅"):
-                            _base = _base[~_base["ラベル発行済"]]
+                            _base = _base[_todo]
                         else:
-                            _base = _base[_base["ラベル発行済"]]
+                            _base = _base[_base["ラベル発行済"] | _kept]
 
             if _use_dt and isinstance(_u_rng, (tuple, list)) and len(_u_rng) == 2 and not _base.empty:
                 _bd = pd.to_datetime(_base["納品予定日"], errors="coerce").dt.normalize()
@@ -3928,14 +3982,19 @@ elif pg == "⭐ 特注・チャータースケジュール":
 
                 _ba1, _ba2, _ba3 = st.columns([2, 1.5, 1.5])
                 _ba1.markdown(f"表示中：**{len(_tbl)}件**")
+                _n_kept = int(_tbl["ID"].isin(_recent).sum())
+                if _n_kept:
+                    st.caption(f"今処理した {_n_kept}件は、取り消せるように一覧に残しています。")
+                    if st.button("🧹 処理済みを一覧から外す", key="sp_lbl_clear_recent"):
+                        st.session_state.pop("_lbl_recent", None); rerun_here()
                 if _ba2.button("☑️ 表示中をすべてチェックON", use_container_width=True, key="lbl_chk_all_on"):
                     st.session_state["_lbl_chk_preset"] = True
                     st.session_state["_lbl_chk_ver"] = _ver + 1
-                    st.rerun()
+                    rerun_here()
                 if _ba3.button("⬜ チェックをすべて外す", use_container_width=True, key="lbl_chk_all_off"):
                     st.session_state["_lbl_chk_preset"] = False
                     st.session_state["_lbl_chk_ver"] = _ver + 1
-                    st.rerun()
+                    rerun_here()
 
                 _ed_lbl = st.data_editor(
                     _tbl_edit,
@@ -3970,7 +4029,7 @@ elif pg == "⭐ 特注・チャータースケジュール":
                         flash("success", f"✅ {res}件のラベル状態を保存しました（カレンダーにも反映済み）。")
                     else:
                         flash("error", f"⚠️ {res}")
-                    st.rerun()
+                    rerun_here()
 
     _render_special_schedule_page()
     # ─────────────────────────────────────────────
@@ -4646,7 +4705,3 @@ elif pg == "⚙️ マスタ・分析":
             st.rerun()
         with _m6_msg_area:
             show_flash_inline()
-    
-    
-                
-    
