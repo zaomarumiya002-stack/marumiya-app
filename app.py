@@ -470,7 +470,7 @@ SHEET_COLS = {
                          "最少人員_調合","最少人員_成形","最少人員_包装","最少人員_レトルト","キーマン必要",
                          "特注フラグ","チャーターフラグ","ラベル要フラグ","ラベル種別メモ"],
         "customers":        ["顧客名","ふりがな","帳合先","支店名","ラベル要フラグ"],
-        "packaging_master": ["資材名","品番","規格","仕入先","保管場所","単位","初期在庫","発注点","発注リードタイム","管理区分"],
+        "packaging_master": ["資材名","品番","規格","仕入先","保管場所","単位","初期在庫","発注点","発注リードタイム","管理区分","区分","単価"],
         "packaging_logs":   ["ID","登録日","資材名","処理区分","数量","理由","備考","関連製品名","理論在庫","登録日時"],
         "shipping_master":  ["運送会社名"],
         "special_schedule": ["ID","受注ID","製品名","顧客名","納品予定日","出荷予定日","備考","更新日時"],
@@ -549,6 +549,9 @@ def _parse_sheet(name, data):
             if c in df.columns: df[c] = df[c].astype(str).str.upper() == "TRUE"
             
         if "製造登録区分" not in df.columns: df["製造登録区分"] = df.get("資材消費単位", "ケース")
+        if name == "packaging_master":
+            df["区分"] = df["区分"].astype(str).str.strip().replace({"": "資材", "nan": "資材"})
+            df["単価"] = pd.to_numeric(df["単価"].astype(str).str.replace(r"[,，¥￥円\s]", "", regex=True), errors="coerce").fillna(0).astype(float)
             
         return df[ordered_cols]
     except Exception as e:
@@ -708,6 +711,8 @@ def _overwrite_verified(ws, values, old=None):
     if old is None: old = ws.get_all_values()
     old_rows = len(old); old_cols = max((len(r) for r in old), default=0)
     n_rows = len(values); n_cols = max(len(r) for r in values)
+    _cc = getattr(ws, "col_count", None)
+    if isinstance(_cc, int) and _cc < n_cols: ws.add_cols(n_cols - _cc)
     ws.update(values=values, range_name="A1")
     try:
         if old_rows > n_rows: ws.batch_clear([f"{rowcol_to_a1(n_rows + 1, 1)}:{rowcol_to_a1(old_rows, max(old_cols, n_cols))}"])
@@ -756,7 +761,7 @@ def save_sync(name, df):
                 if _pr[0] is False:
                     return _save_fail(_pr[1])
                 _info = _pr[1]
-                st.cache_data.clear()
+                _fetch_all_raw.clear()
                 _newdf = _parse_sheet(name, _info["after"])
                 st.session_state[f"{name}_df"] = _newdf
                 if "ID" in _newdf.columns: st.session_state[f"{name}_known_ids"] = set(_newdf["ID"].astype(str).tolist())
@@ -796,7 +801,7 @@ def save_sync(name, df):
             if not _ok:
                 return _save_fail(f"⚠️ {name} を書き込んだ後の確認で、シートの内容が保存内容と一致しませんでした。保存されていない可能性があります。もう一度保存してください。")
 
-            st.cache_data.clear()
+            _fetch_all_raw.clear()
             st.session_state[f"{name}_df"] = _parse_sheet(name, _back)
             if "ID" in ds.columns: st.session_state[f"{name}_known_ids"] = set(ds["ID"].tolist())
         if _removed: audit_log("削除", name, _removed)
@@ -889,7 +894,7 @@ def app_sync(name, nr, fatal=True):
     if rowdict is None:
         rowdict = {k: ("" if pd.isna(v) else str(v)) for k, v in nr.iloc[0].to_dict().items()}
     try:
-        st.cache_data.clear()
+        _fetch_all_raw.clear()
         _cur = st.session_state[f"{name}_df"]
         _row = nr.copy()
         for _c in _cur.columns:
@@ -1004,17 +1009,19 @@ def fn(n): return f"⚫️ {n}" if "黒" in str(n) else f"⚪️ {n}" if "白" i
 _PUI_CACHE = {}
 def pui(pn):
     if mst.empty or not pn: return "ケース", 10, 4
-    if pn in _PUI_CACHE: return _PUI_CACHE[pn]
-    r = mst[mst["製品名"] == pn]
-    if r.empty:
-        _PUI_CACHE[pn] = ("ケース", 10, 4); return _PUI_CACHE[pn]
-    row = r.iloc[0]
-    kbn = str(row.get("製造登録区分", "ケース")).strip()
-    if kbn not in ["ケース", "袋", "甲", "甲数管理"]: kbn = "ケース"
-    nyu = max(1, to_int(row.get("入数", 10)))
-    kou = max(1, to_int(row.get("甲消費数", 4)))
-    _PUI_CACHE[pn] = (kbn, nyu, kou)
-    return _PUI_CACHE[pn]
+    if not _PUI_CACHE:
+        # 製品ごとに表全体を検索せず、1回だけまとめて辞書を作る
+        for row in mst.drop_duplicates(subset=["製品名"]).to_dict("records"):
+            kbn = str(row.get("製造登録区分", "ケース")).strip()
+            if kbn not in ["ケース", "袋", "甲", "甲数管理"]: kbn = "ケース"
+            _PUI_CACHE[row.get("製品名")] = (kbn, max(1, to_int(row.get("入数", 10))), max(1, to_int(row.get("甲消費数", 4))))
+    return _PUI_CACHE.get(pn, ("ケース", 10, 4))
+
+MAT_KINDS = ["原料", "資材", "備品"]
+def unit_of(name):
+    """原料・資材・備品の単位（未設定は「枚」）"""
+    u = str(p_sum.get(name, {}).get("単位", "")).strip() if name else ""
+    return u if u and u != "nan" else "枚"
 
 def unit_short(p):
     return "甲" if pui(p)[0] == "甲数管理" else "cs"
@@ -1214,6 +1221,7 @@ def _build_calc_engine():
                 "単位":str(r.get("単位","")), "期首在庫":to_int(r.get("初期在庫",0)),
                 "発注点":to_int(r.get("発注点",0)), "発注リードタイム":to_int(r.get("発注リードタイム",7)),
                 "管理区分":str(r.get("管理区分","定期発注(自動)")),
+                "区分":str(r.get("区分","資材") or "資材"), "単価":float(r.get("単価",0) or 0),
                 "入庫":0, "出庫":0, "現在庫":0
             }
     for pn in p_sum_.keys(): pf_.setdefault(pn, {})
@@ -1367,7 +1375,7 @@ def _label_ctx():
     _lrs = st.session_state.get("label_rules_df", lr_s)
     cf = {}
     if isinstance(_cdf, pd.DataFrame) and not _cdf.empty and "ラベル要フラグ" in _cdf.columns:
-        for _, r in _cdf.iterrows():
+        for r in _cdf.to_dict("records"):
             fl = bool(r["ラベル要フラグ"]); t = str(r.get("帳合先", "")).strip(); b = str(r.get("支店名", "")).strip(); n = str(r.get("顧客名", "")).strip()
             keys = []
             if n: keys.append(_lnorm(n))
@@ -1376,12 +1384,12 @@ def _label_ctx():
             for k in keys: cf[k] = cf.get(k, False) or fl
     pf_lbl = {}
     if isinstance(_mst, pd.DataFrame) and not _mst.empty and "ラベル要フラグ" in _mst.columns:
-        for _, r in _mst.iterrows():
+        for r in _mst.to_dict("records"):
             p = str(r.get("製品名", "")).strip()
             if p and p not in pf_lbl: pf_lbl[p] = (bool(r["ラベル要フラグ"]), str(r.get("ラベル種別メモ", "") or "").strip())
     rules = {}
     if isinstance(_lrs, pd.DataFrame) and not _lrs.empty:
-        for _, r in _lrs.iterrows():
+        for r in _lrs.to_dict("records"):
             c, p, y = str(r.get("顧客名", "")).strip(), str(r.get("製品名", "")).strip(), str(r.get("ラベル要否", "")).strip()
             if c and p and y in ("要", "不要"): rules[(_lnorm(c), p)] = (y == "要", str(r.get("備考", "") or "").strip())
     _LBL_CTX.update({"cf": cf, "pf": pf_lbl, "rules": rules}); return _LBL_CTX
@@ -1523,6 +1531,187 @@ def exclude_adjust(df):
     n = df["備考"].fillna("").astype(str) if "備考" in df.columns else pd.Series("", index=df.index)
     c = df["顧客名"].fillna("").astype(str) if "顧客名" in df.columns else pd.Series("", index=df.index)
     return df[~(n.str.contains("【在庫調整|【棚卸確定") | c.isin(["在庫調整", "在庫調整（棚卸）"]))]
+
+# ─────────────────────────────────────────────
+# 💴 原料・資材・備品の 発注／使用 分析
+# ─────────────────────────────────────────────
+def _num(s):
+    return pd.to_numeric(s.astype(str).str.replace(",", "", regex=False), errors="coerce").fillna(0).astype(float)
+
+def material_events():
+    """発注と使用を、金額つきの明細にする。"""
+    cur_price = {n: float(d.get("単価", 0)) for n, d in p_sum.items()}
+    po = st.session_state.get("order_purchases_df", pd.DataFrame())
+    orders = pd.DataFrame(columns=["資材名", "日付", "数量", "単価", "金額"])
+    if not po.empty:
+        o = po[po["ステータス"].astype(str) != "キャンセル"]
+        o = pd.DataFrame({"資材名": o["資材名"].astype(str), "日付": pd.to_datetime(o["発注日"].astype(str), errors="coerce", format="mixed"),
+                          "数量": _num(o["発注数"]), "単価": _num(o["発注単価"])}).dropna(subset=["日付"])
+        o = o[o["資材名"].isin(p_sum.keys())].sort_values("日付", kind="stable")
+        orders = o
+    # 単価の履歴（発注時の単価。0円は除く）
+    hist = orders.loc[orders["単価"] > 0, ["資材名", "日付", "単価"]].copy()
+    if not orders.empty:
+        orders = orders.assign(単価=orders["単価"].where(orders["単価"] > 0, orders["資材名"].map(cur_price)).fillna(0))
+        orders["金額"] = orders["数量"] * orders["単価"]
+    # 使用＝出庫・製造連動（棚卸調整は実際の使用ではないので除外）
+    uses = pd.DataFrame(columns=["資材名", "日付", "数量", "単価", "金額"])
+    if not pk_l.empty:
+        kind = pk_l["処理区分"].astype(str)
+        m = (kind.str.contains("出庫|連動")) & (pk_l["理由"].astype(str) != "棚卸調整") & pk_l["資材名"].astype(str).isin(p_sum.keys())
+        u = pd.DataFrame({"資材名": pk_l.loc[m, "資材名"].astype(str), "日付": pd.to_datetime(pk_l.loc[m, "登録日"], errors="coerce"),
+                          "数量": _num(pk_l.loc[m, "数量"])}).dropna(subset=["日付"])
+        if not u.empty:
+            u["日付"] = u["日付"].astype("datetime64[ns]"); u["資材名"] = u["資材名"].astype(object)
+            u = u.sort_values("日付", kind="stable")
+            if not hist.empty:
+                h = hist.astype({"日付": "datetime64[ns]", "資材名": object}).sort_values("日付", kind="stable")
+                u = pd.merge_asof(u, h, on="日付", by="資材名")   # その時点の直近の発注単価
+            else:
+                u["単価"] = np.nan
+            u["単価"] = u["単価"].fillna(u["資材名"].map(cur_price)).fillna(0)
+            u["金額"] = u["数量"] * u["単価"]
+            uses = u
+    return orders, uses, hist
+
+def material_table(orders, uses, hist, over_months):
+    """品目ごとの在庫・発注頻度・使用傾向と、見直しの判定。"""
+    t0 = pd.Timestamp(jst_today()); d90, d180 = t0 - pd.Timedelta(days=90), t0 - pd.Timedelta(days=180)
+    u_past = uses[uses["日付"] <= t0]
+    u_all = {k: g for k, g in u_past.groupby("資材名")}
+    o_all = {k: g for k, g in orders.groupby("資材名")}
+    h_all = {k: g["単価"].tolist() for k, g in hist.groupby("資材名")}
+    first_log = {}
+    if not pk_l.empty:
+        first_log = pd.to_datetime(pk_l["登録日"], errors="coerce").groupby(pk_l["資材名"].astype(str)).min().to_dict()
+    rows = []
+    for name, d in p_sum.items():
+        u = u_all.get(name, u_past.iloc[0:0]); o = o_all.get(name, orders.iloc[0:0])
+        recent = float(u.loc[u["日付"] > d90, "数量"].sum())
+        before = float(u.loc[(u["日付"] > d180) & (u["日付"] <= d90), "数量"].sum())
+        first = first_log.get(name)
+        days = 90 if pd.isna(first) or first is None else min(90, max(30, (t0 - first).days + 1))
+        monthly = recent / days * 30
+        stock = int(d.get("現在庫", 0)); hp = h_all.get(name, [])
+        price = float(d.get("単価", 0)) or (hp[-1] if hp else 0.0)
+        cover = max(stock, 0) / monthly if monthly > 0 else None
+        o_dates = o["日付"].drop_duplicates()
+        gap = (o_dates.iloc[-1] - o_dates.iloc[0]).days / (len(o_dates) - 1) if len(o_dates) > 1 else None
+        n90 = int((o["日付"] > d90).sum())
+        if before > 0:
+            chg = (recent - before) / before * 100
+            trend = f"📈 増加 {chg:+.0f}%" if chg >= 20 else (f"📉 減少 {chg:+.0f}%" if chg <= -20 else f"➡️ 横ばい {chg:+.0f}%")
+        else:
+            trend = "🆕 使用開始" if recent > 0 else "―"
+        on_demand = d.get("管理区分") == "都度発注(受注連動)"
+        short = d.get("不足数", 0) > 0 if on_demand else stock < d.get("発注点", 0)
+        if short: judge = "🔴 発注が必要"
+        elif stock > 0 and recent == 0 and not d.get("受注残", 0): judge = "⚪ 90日間使用なし（滞留を確認）"
+        elif cover is not None and cover > over_months and not on_demand: judge = "🟠 在庫が多い（発注を抑える）"
+        elif n90 >= 6: judge = "🟡 発注が頻繁（まとめ発注を検討）"
+        else: judge = "✅ 適正"
+        rows.append({"区分": d.get("区分", "資材"), "品目": name, "判定": judge, "単位": unit_of(name), "単価": price,
+                     "単価の変化": (f"{(hp[-1] / hp[-2] - 1) * 100:+.1f}%" if len(hp) > 1 else "―"),
+                     "現在庫": stock, "在庫金額": round(max(stock, 0) * price), "月平均使用": round(monthly, 1),
+                     "在庫月数": (round(cover, 1) if cover is not None else None), "使用傾向": trend,
+                     "直近90日の発注回数": n90, "平均発注間隔(日)": (round(gap) if gap is not None else None),
+                     "現在の発注点": int(d.get("発注点", 0)), "推奨発注点": (None if on_demand else int(d.get("推奨発注点", 0)))})
+    return pd.DataFrame(rows)
+
+def render_material_analysis():
+    if not p_sum:
+        st.info("「⚙️ マスタ・分析」→「📦 資材」で品目を登録してください。"); return
+    orders, uses, hist = material_events()
+    c1, c2, c3 = st.columns([2, 1, 1])
+    kinds = c1.multiselect("区分", MAT_KINDS, default=MAT_KINDS, key="ma_kinds") or MAT_KINDS
+    unit = c2.radio("集計単位", ["月", "年"], horizontal=True, key="ma_unit")
+    span = c3.selectbox("期間", [12, 24, 36], format_func=lambda x: f"直近{x}ヶ月", key="ma_span", disabled=(unit == "年"))
+    names = [n for n, d in p_sum.items() if d.get("区分", "資材") in kinds]
+    if not names:
+        st.info("選んだ区分の品目がありません。"); return
+    orders = orders[orders["資材名"].isin(names)]; uses = uses[uses["資材名"].isin(names)]
+    t0 = pd.Timestamp(jst_today()); tomorrow = t0 + pd.Timedelta(days=1)
+    if unit == "月":
+        start = t0.replace(day=1) - pd.DateOffset(months=span - 1)
+        p_start, p_end = start - pd.DateOffset(months=span), tomorrow - pd.DateOffset(months=span)
+        label, cmp_label, fmt = f"直近{span}ヶ月", f"その前の{span}ヶ月比", "%Y-%m"
+    else:
+        start = t0.replace(month=1, day=1)
+        p_start, p_end = start - pd.DateOffset(years=1), tomorrow - pd.DateOffset(years=1)
+        label, cmp_label, fmt = "今年", "前年同期比", "%Y年"
+
+    def _in(df, a, b): return df[(df["日付"] >= a) & (df["日付"] < b)]
+    def _delta(now, prev): return f"{(now / prev - 1) * 100:+.1f}%" if prev > 0 else None
+    o_now, o_prev = _in(orders, start, tomorrow), _in(orders, p_start, p_end)
+    u_now, u_prev = _in(uses, start, tomorrow), _in(uses, p_start, p_end)
+    over = st.slider("「在庫が多い」と判定する在庫月数（何ヶ月分を超えたら）", 1.0, 12.0, 3.0, 0.5, key="ma_over")
+    tbl = material_table(orders, uses, hist, over)
+    tbl = tbl[tbl["区分"].isin(kinds)]
+    k = st.columns(4)
+    k[0].metric(f"{label}の発注金額", f"¥{o_now['金額'].sum():,.0f}", _delta(o_now["金額"].sum(), o_prev["金額"].sum()), delta_color="off")
+    k[1].metric(f"{label}の使用金額", f"¥{u_now['金額'].sum():,.0f}", _delta(u_now["金額"].sum(), u_prev["金額"].sum()), delta_color="off")
+    k[2].metric(f"{label}の発注回数", f"{len(o_now):,} 回", _delta(len(o_now), len(o_prev)), delta_color="off")
+    k[3].metric("現在の在庫金額", f"¥{tbl['在庫金額'].sum():,.0f}")
+    st.caption(f"増減は{cmp_label}。使用金額は使用時点の直近の発注単価（無ければマスタ単価）で計算します。棚卸調整とキャンセルした発注は含みません。今の月・年は途中の集計です。")
+    n_np = int((tbl["単価"] <= 0).sum())
+    if n_np: st.warning(f"単価が未設定の品目が {n_np} 件あり、金額は0円で集計されています。")
+
+    # 推移（年は全期間）
+    o_c = _in(orders, start, tomorrow) if unit == "月" else orders[orders["日付"] < tomorrow]
+    u_c = _in(uses, start, tomorrow) if unit == "月" else uses[uses["日付"] < tomorrow]
+    if unit == "月":
+        periods = pd.date_range(start, t0, freq="MS").strftime(fmt).tolist()
+    else:
+        periods = sorted(set(o_c["日付"].dt.strftime(fmt)) | set(u_c["日付"].dt.strftime(fmt)))
+    def _by(df, col, how="sum"):
+        g = df.groupby(df["日付"].dt.strftime(fmt))[col]
+        return (g.sum() if how == "sum" else g.count()).reindex(periods, fill_value=0)
+    fig = go.Figure()
+    fig.add_bar(x=periods, y=_by(o_c, "金額"), name="発注金額")
+    fig.add_bar(x=periods, y=_by(u_c, "金額"), name="使用金額")
+    fig.add_scatter(x=periods, y=_by(o_c, "数量", "count"), name="発注回数", yaxis="y2", mode="lines+markers")
+    fig.update_layout(title=f"{unit}ごとの発注・使用金額と発注頻度", barmode="group", height=380, xaxis_type="category",
+                      yaxis=dict(title="円"), yaxis2=dict(title="回", overlaying="y", side="right", rangemode="tozero", showgrid=False),
+                      legend=dict(orientation="h"), margin=dict(l=10, r=10, t=50, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+
+    sec("⚖️ 適正化と在庫管理（品目ごとの判定）")
+    order_key = {"🔴": 0, "🟠": 1, "⚪": 2, "🟡": 3, "✅": 4}
+    view = tbl.assign(_o=tbl["判定"].str[0].map(order_key)).sort_values(["_o", "在庫金額"], ascending=[True, False]).drop(columns="_o")
+    st.dataframe(view, hide_index=True, use_container_width=True,
+                 column_config={"単価": st.column_config.NumberColumn(format="¥%.2f"), "在庫金額": st.column_config.NumberColumn(format="¥%d")})
+    excel_or_csv_download(view, f"原料資材備品_判定_{jst_today()}", sheet_name="判定", key="ma_dl_tbl")
+
+    sec(f"📅 品目 × {unit} の一覧")
+    metric = st.selectbox("表示する値", ["使用金額", "発注金額", "使用数", "発注数", "発注回数"], key="ma_metric")
+    src = u_c if metric.startswith("使用") else o_c
+    if src.empty:
+        st.info("この期間のデータはありません。")
+    else:
+        col = "金額" if metric.endswith("金額") else "数量"
+        piv = src.assign(期間=src["日付"].dt.strftime(fmt)).pivot_table(index="資材名", columns="期間", values=col,
+                         aggfunc=("count" if metric == "発注回数" else "sum"), fill_value=0).reindex(columns=periods, fill_value=0)
+        piv = piv.round().astype(int); piv["合計"] = piv.sum(axis=1)
+        piv = piv.sort_values("合計", ascending=False).rename_axis("品目").reset_index()
+        piv.columns.name = None
+        st.dataframe(piv, hide_index=True, use_container_width=True)
+        excel_or_csv_download(piv, f"{metric}_{unit}別_{jst_today()}", sheet_name=metric, key="ma_dl_piv")
+
+    sec("🔎 品目ごとの推移")
+    item = st.selectbox("品目", names, key="ma_item")
+    if item:
+        oi, ui = o_c[o_c["資材名"] == item], u_c[u_c["資材名"] == item]
+        fig2 = go.Figure()
+        fig2.add_bar(x=periods, y=_by(oi, "数量"), name="発注数")
+        fig2.add_bar(x=periods, y=_by(ui, "数量"), name="使用数")
+        fig2.update_layout(title=f"【{item}】発注数と使用数（{unit_of(item)}）", barmode="group", height=320, xaxis_type="category",
+                           legend=dict(orientation="h"), margin=dict(l=10, r=10, t=50, b=10))
+        st.plotly_chart(fig2, use_container_width=True)
+        hi = hist[hist["資材名"] == item]
+        if not hi.empty:
+            fig3 = px.line(hi, x="日付", y="単価", markers=True, title=f"【{item}】発注単価の推移（円）")
+            fig3.update_layout(height=260, margin=dict(l=10, r=10, t=50, b=10))
+            st.plotly_chart(fig3, use_container_width=True)
 
 # ─────────────────────────────────────────────
 # サイドバー
@@ -2477,7 +2666,14 @@ elif pg == "📦 資材・入出庫":
                 if "在庫日数" in _sum_df.columns:
                     _sum_df = _sum_df.drop(columns=["在庫日数"])
                 _sum_df = _sum_df.rename(columns={"在庫日数表示": "在庫日数"})
-                _sum_cols = [c for c in ["資材名","管理区分","現在庫","発注点(推奨)","状態","在庫日数","単位"] if c in _sum_df.columns]
+                _sum_df["在庫金額"] = (_sum_df["現在庫"].clip(lower=0) * _sum_df["単価"]).round().astype(int)
+                _kc = st.columns(len(MAT_KINDS) + 1)
+                _kc[0].metric("在庫金額 合計", f"¥{_sum_df['在庫金額'].sum():,}")
+                for _i, _k in enumerate(MAT_KINDS, start=1):
+                    _kc[_i].metric(f"{_k}", f"¥{_sum_df.loc[_sum_df['区分'] == _k, '在庫金額'].sum():,}")
+                _n_np = int((_sum_df["単価"] <= 0).sum())
+                if _n_np: st.caption(f"⚠️ 単価が未設定の品目が {_n_np} 件あります（在庫金額は0円で計算）。「⚙️ マスタ・分析」→「📦 資材」で設定できます。")
+                _sum_cols = [c for c in ["区分","資材名","単価","在庫金額","管理区分","現在庫","発注点(推奨)","状態","在庫日数","単位"] if c in _sum_df.columns]
                 
                 def _highlight_mat(row):
                     mat_name = row.get("資材名", "")
@@ -2490,7 +2686,8 @@ elif pg == "📦 資材・入出庫":
     elif _pk_tab == "p3":
         pd_t = st.date_input("📅 処理日", value=jst_today())
         pack_mst_unique = pk_m.drop_duplicates(subset=["資材名"]) if not pk_m.empty else pd.DataFrame(columns=["資材名"])
-        c1,c2 = st.columns([1.5,2.5]); s_pk = c1.text_input("🔍 検索"); f_pk = [p for p in pack_mst_unique["資材名"].tolist() if s_pk in p and str(p)] if s_pk else [p for p in pack_mst_unique["資材名"].tolist() if str(p)]
+        _kf = st.radio("品目の区分", ["すべて"] + MAT_KINDS, horizontal=True, key="pk_kind_in")
+        c1,c2 = st.columns([1.5,2.5]); s_pk = c1.text_input("🔍 検索"); f_pk = [p for p in pack_mst_unique["資材名"].tolist() if str(p) and s_pk in str(p) and (_kf == "すべて" or p_sum.get(p, {}).get("区分") == _kf)]
         sl_pk = c2.selectbox("📦 資材", options=f_pk, index=None)
         pt = st.radio("区分", ["📥 入庫","📤 出庫","📋 棚卸"], horizontal=True)
         if "棚卸" in pt: pq = st.number_input("実在庫数", min_value=0, step=1, value=None); ro = ["棚卸調整"]
@@ -2516,7 +2713,7 @@ elif pg == "📦 資材・入出庫":
                 elif lq > 0:
                     app_sync("packaging_logs", pd.DataFrame([{"ID":new_id(),"登録日":pd.to_datetime(pd_t),"資材名":sl_pk,"処理区分":fpt,"数量":lq,"理由":pr,"関連製品名":"","理論在庫":"","備考":prm,"登録日時":datetime.now(JST).replace(tzinfo=None)}]))
                     disp_type = "入庫" if "入庫" in pt else "出庫"
-                    flash("success", f"✅ 登録しました！【{sl_pk}】 {disp_type} {lq:,} 枚 / {pr}")
+                    flash("success", f"✅ 登録しました！【{sl_pk}】 {disp_type} {lq:,} {unit_of(sl_pk)} / {pr}")
                     st.rerun()
                 else:
                     flash("error", "⚠️ 数量は1以上を入力してください")
@@ -2623,7 +2820,7 @@ elif pg == "📦 資材・入出庫":
                     _ok, _ = _overwrite_verified(_wsp, [_ds.columns.tolist()] + _ds.values.tolist())
                 if not _ok:
                     return _save_fail("⚠️ 資材発注を書き込んだ後の確認で、シートの内容が保存内容と一致しませんでした。もう一度保存してください。")
-                st.cache_data.clear()
+                _fetch_all_raw.clear()
                 st.session_state.order_purchases_df = df
                 st.session_state.po_df_loaded = True
                 bump_data_ver()
@@ -2649,8 +2846,15 @@ elif pg == "📦 資材・入出庫":
             _po_mat = po_c2.selectbox("📦 資材名", options=_po_filtered, index=None, key="po_mat_sel")
             po_r1, po_r2, po_r3 = st.columns(3)
             _po_date  = po_r1.date_input("📅 発注日", value=jst_today(), key="po_date")
-            _po_qty   = po_r2.number_input("発注数（枚）", min_value=1, step=100, value=1000, key="po_qty")
-            _po_price = po_r3.number_input("単価（円/枚）", min_value=0, step=1, value=0, key="po_price", format="%d")
+            _po_qty   = po_r2.number_input("発注数", min_value=1, step=100, value=1000, key="po_qty")
+            _po_unit = unit_of(_po_mat)
+            _po_mprice = float(p_sum.get(_po_mat, {}).get("単価", 0)) if _po_mat else 0.0
+            _po_price = po_r3.number_input(f"単価（円/{_po_unit}）", min_value=0.0, step=1.0, value=_po_mprice, key=f"po_price_{_po_mat}", format="%.2f")
+            _po_upd_price = False
+            if _po_mat:
+                st.caption(f"発注金額：¥{_po_qty * _po_price:,.0f}（{_po_qty:,}{_po_unit} × ¥{_po_price:,.2f}）")
+                if _po_price > 0 and abs(_po_price - _po_mprice) > 0.001:
+                    _po_upd_price = st.checkbox("この単価を資材マスタにも反映する", value=True, key="po_upd_price")
             po_r4, po_r5 = st.columns(2)
             _po_supplier = po_r4.text_input("🏢 仕入先", key="po_supplier", placeholder=p_sum.get(_po_mat,{}).get("仕入先","") if _po_mat else "")
             _lt_days = to_int(pk_m[pk_m["資材名"]==_po_mat]["発注リードタイム"].iloc[0]) if (not pk_m.empty and _po_mat and _po_mat in pk_m["資材名"].values) else 7
@@ -2663,10 +2867,10 @@ elif pg == "📦 資材・入出庫":
                 if _d_info.get("管理区分") == "都度発注(受注連動)":
                     _req = _d_info.get("受注残", 0)
                     _col = "#FEE2E2" if _cur_inv + _d_info.get("発注残",0) < _req else "#D1FAE5"
-                    st.markdown(f'<div style="background:{_col};border-radius:8px;padding:8px 14px;font-size:13px;margin:4px 0;">📊 <b>{_po_mat} [受注連動]</b>  現在庫: <b>{_cur_inv:,} 枚</b>  必要量: {_req:,} 枚  → 発注後予定在庫: <b>{_cur_inv + _po_qty:,} 枚</b></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div style="background:{_col};border-radius:8px;padding:8px 14px;font-size:13px;margin:4px 0;">📊 <b>{_po_mat} [受注連動]</b>  現在庫: <b>{_cur_inv:,} {_po_unit}</b>  必要量: {_req:,} {_po_unit}  → 発注後予定在庫: <b>{_cur_inv + _po_qty:,} {_po_unit}</b></div>', unsafe_allow_html=True)
                 else:
                     _col = "#FEE2E2" if _cur_inv < _order_pt else "#D1FAE5"
-                    st.markdown(f'<div style="background:{_col};border-radius:8px;padding:8px 14px;font-size:13px;margin:4px 0;">📊 <b>{_po_mat}</b>  現在庫: <b>{_cur_inv:,} 枚</b>  発注点: {_order_pt:,} 枚  {"⚠️ 発注点以下！" if _cur_inv < _order_pt else "✅ 在庫充足"}  → 発注後予定在庫: <b>{_cur_inv + _po_qty:,} 枚</b></div>', unsafe_allow_html=True)
+                    st.markdown(f'<div style="background:{_col};border-radius:8px;padding:8px 14px;font-size:13px;margin:4px 0;">📊 <b>{_po_mat}</b>  現在庫: <b>{_cur_inv:,} {_po_unit}</b>  発注点: {_order_pt:,} {_po_unit}  {"⚠️ 発注点以下！" if _cur_inv < _order_pt else "✅ 在庫充足"}  → 発注後予定在庫: <b>{_cur_inv + _po_qty:,} {_po_unit}</b></div>', unsafe_allow_html=True)
             
             _po_reg_msg_area = st.container()
             if st.button("✅ 発注を登録", type="primary", use_container_width=True, key="po_reg_btn"):
@@ -2698,10 +2902,13 @@ elif pg == "📦 資材・入出庫":
                             "登録日時": _now_ts.strftime("%Y-%m-%d %H:%M:%S")
                         }])
                         merged_po = pd.concat([po_df, _new_po], ignore_index=True)
-                        _save_po(merged_po)
+                        if _save_po(merged_po) and _po_upd_price:
+                            _pm = st.session_state.packaging_master_df.copy()
+                            _pm.loc[_pm["資材名"] == _po_mat, "単価"] = float(_po_price)
+                            save_sync("packaging_master", _pm)
                         st.session_state._last_po_submit_key = _submit_key
                         st.session_state._last_po_submit_ts = _now_ts
-                        flash("success", f"✅ 発注を登録しました！【{_po_mat}】 {_po_qty:,}枚  納入予定: {_po_eta.strftime('%Y/%m/%d')}")
+                        flash("success", f"✅ 発注を登録しました！【{_po_mat}】 {_po_qty:,}{_po_unit}  納入予定: {_po_eta.strftime('%Y/%m/%d')}")
                         st.rerun()
             with _po_reg_msg_area:
                 show_flash_inline()
@@ -2716,7 +2923,7 @@ elif pg == "📦 資材・入出庫":
                     if not _dups.empty:
                         st.markdown(f'<div class="danger-banner">🚨 内容が完全に一致する発注が {len(_dups)} 組見つかりました。二重登録の可能性があります。下の一覧で確認し、不要な行は🗑️削除にチェックして保存してください。</div>', unsafe_allow_html=True)
                         for _, _d in _dups.iterrows():
-                            st.markdown(f"- 【{_d['資材名']}】 {_d['発注日']}　{_d['発注数']}枚　仕入先:{_d['仕入先'] or '（空欄）'}　→ {_d['件数']}件重複")
+                            st.markdown(f"- 【{_d['資材名']}】 {_d['発注日']}　{_d['発注数']}{unit_of(_d['資材名'])}　仕入先:{_d['仕入先'] or '（空欄）'}　→ {_d['件数']}件重複")
 
                 _po_disp = po_df.copy()
                 _po_disp["_eta"] = pd.to_datetime(_po_disp["納入予定日"], errors="coerce")
@@ -2780,7 +2987,7 @@ elif pg == "📦 資材・入出庫":
             _open_po = po_df[po_df["ステータス"].isin(["発注済","一部納入"])].copy() if not po_df.empty else pd.DataFrame()
             if _open_po.empty: st.success("✅ 処理待ちの発注はありません。")
             else:
-                _open_po["表示"] = _open_po.apply(lambda r: f"[{r.get('発注ID','')}] {r.get('資材名','')}  発注{r.get('発注数','')}枚  納入予定:{r.get('納入予定日','')}", axis=1)
+                _open_po["表示"] = _open_po.apply(lambda r: f"[{r.get('発注ID','')}] {r.get('資材名','')}  発注{r.get('発注数','')}{unit_of(r.get('資材名',''))}  納入予定:{r.get('納入予定日','')}", axis=1)
                 _sel_po_label = st.selectbox("処理する発注を選択", options=_open_po["表示"].tolist(), key="po_sel_complete")
                 _sel_po_idx = _open_po[_open_po["表示"]==_sel_po_label].index[0] if _sel_po_label else None
                 if _sel_po_idx is not None:
@@ -2788,14 +2995,14 @@ elif pg == "📦 資材・入出庫":
                     _mat_nm = _sel_row.get("資材名","")
                     _ord_qty = to_int(_sel_row.get("発注数",0))
                     _already = to_int(_sel_row.get("実際納入数",0))
-                    st.markdown(f"""<div style="background:#EFF6FF;border-radius:8px;padding:10px 14px;margin:6px 0;font-size:13px;">📦 <b>{_mat_nm}</b>　発注数: {_ord_qty:,}枚　既納入数: {_already:,}枚　残: {max(0,_ord_qty-_already):,}枚</div>""", unsafe_allow_html=True)
+                    st.markdown(f"""<div style="background:#EFF6FF;border-radius:8px;padding:10px 14px;margin:6px 0;font-size:13px;">📦 <b>{_mat_nm}</b>　発注数: {_ord_qty:,}{unit_of(_mat_nm)}　既納入数: {_already:,}{unit_of(_mat_nm)}　残: {max(0,_ord_qty-_already):,}{unit_of(_mat_nm)}</div>""", unsafe_allow_html=True)
                     _del_c1, _del_c2, _del_c3 = st.columns(3)
                     _actual_date = _del_c1.date_input("📅 実際の納入日", value=jst_today(), key="po_actual_date")
-                    _actual_qty  = _del_c2.number_input("📦 実際の納入数（枚）", min_value=1, step=100, value=max(1, _ord_qty - _already), key="po_actual_qty")
+                    _actual_qty  = _del_c2.number_input("📦 実際の納入数", min_value=1, step=100, value=max(1, _ord_qty - _already), key="po_actual_qty")
                     _po_comp_rem = _del_c3.text_input("備考", key="po_comp_rem")
                     _new_total = _already + _actual_qty
                     _new_status = "納入完了" if _new_total >= _ord_qty else "一部納入"
-                    st.caption(f"納入後合計: {_new_total:,}枚 / {_ord_qty:,}枚  → ステータス:「{_new_status}」　現在庫: {p_sum.get(_mat_nm,{}).get('現在庫',0):,}枚 → {p_sum.get(_mat_nm,{}).get('現在庫',0)+_actual_qty:,}枚")
+                    st.caption(f"納入後合計: {_new_total:,}{unit_of(_mat_nm)} / {_ord_qty:,}{unit_of(_mat_nm)}  → ステータス:「{_new_status}」　現在庫: {p_sum.get(_mat_nm,{}).get('現在庫',0):,}{unit_of(_mat_nm)} → {p_sum.get(_mat_nm,{}).get('現在庫',0)+_actual_qty:,}{unit_of(_mat_nm)}")
                     _comp_msg_area = st.container()
                     if st.button("✅ 納入完了処理を実行", type="primary", use_container_width=True, key="po_comp_btn"):
                         app_sync("packaging_logs", pd.DataFrame([{
@@ -2808,7 +3015,7 @@ elif pg == "📦 資材・入出庫":
                         _po_updated.loc[_po_updated["発注ID"]==_sel_row["発注ID"], "実際納入数"] = str(_new_total)
                         _po_updated.loc[_po_updated["発注ID"]==_sel_row["発注ID"], "ステータス"] = _new_status
                         _save_po(_po_updated)
-                        flash("success", f"✅ 納入完了！【{_mat_nm}】 {_actual_qty:,}枚 入庫  現在庫: {p_sum.get(_mat_nm,{}).get('現在庫',0):,} → {p_sum.get(_mat_nm,{}).get('現在庫',0)+_actual_qty:,}枚  ステータス→「{_new_status}」")
+                        flash("success", f"✅ 納入完了！【{_mat_nm}】 {_actual_qty:,}{unit_of(_mat_nm)} 入庫  現在庫: {p_sum.get(_mat_nm,{}).get('現在庫',0):,} → {p_sum.get(_mat_nm,{}).get('現在庫',0)+_actual_qty:,}{unit_of(_mat_nm)}  ステータス→「{_new_status}」")
                         st.rerun()
                     with _comp_msg_area:
                         show_flash_inline()
@@ -3020,19 +3227,17 @@ elif pg == "📊 在庫・スケジュール":
                     _disp[_col] = _cells
 
             def _css_all(_df):
-                _css = pd.DataFrame("", index=_df.index, columns=_df.columns)
-                for _c, _col in enumerate(_date_cols):
-                    _ci = _css.columns.get_loc(_col)
-                    for _r in range(_nr):
-                        b, o, i = _bal[_r][_c], _out[_r][_c], _inn[_r][_c]
-                        if b < 0: s = "color:#DC2626;font-weight:bold;background-color:#FEE2E2;"
-                        elif b == 0 and o > 0: s = "color:#B45309;font-weight:bold;background-color:#FEF3C7;"
-                        elif o > 0: s = "color:#1E3A8A;background-color:#EAF1FB;"
-                        elif b == 0: s = "color:#94A3B8;background-color:#F1F5F9;"
-                        elif i > 0: s = "color:#047857;background-color:#ECFDF5;"
-                        else: s = ""
-                        _css.iat[_r, _ci] = s
-                return _css
+                _arr = np.full(_df.shape, "", dtype=object)
+                if _nr:
+                    _pos = [_df.columns.get_loc(_col) for _col in _date_cols]
+                    _arr[:, _pos] = np.select(
+                        [_bal < 0, (_bal == 0) & (_out > 0), _out > 0, _bal == 0, _inn > 0],
+                        ["color:#DC2626;font-weight:bold;background-color:#FEE2E2;",
+                         "color:#B45309;font-weight:bold;background-color:#FEF3C7;",
+                         "color:#1E3A8A;background-color:#EAF1FB;",
+                         "color:#94A3B8;background-color:#F1F5F9;",
+                         "color:#047857;background-color:#ECFDF5;"], default="")
+                return pd.DataFrame(_arr, index=_df.index, columns=_df.columns)
 
             _sty = _disp.style.apply(_css_all, axis=None)
             _sty = _sty.map(lambda v: 'color:#B45309;font-weight:bold;background-color:#FEF3C7;' if isinstance(v,str) and v!="OK" else '', subset=["最速欠品日"])
@@ -4045,8 +4250,11 @@ elif pg == "📈 経営・分析ダッシュボード":
             ("d3", "🔎 製品×顧客 検索・分析"),
             ("d5", "🗑️ 廃盤検討"),
             ("d6", "👥 顧客分析"),
+            ("d7", "💴 原料・資材・備品"),
         ])
-        if _dash_tab == "d1":
+        if _dash_tab == "d7":
+            render_material_analysis()
+        elif _dash_tab == "d1":
             if not odf.empty:
                 tm = jst_today().replace(day=1); om = odf[(safe_dt_date(odf["納品予定日"])>=tm)&(odf["不良廃棄フラグ"]==False)]
                 c1,c2,c3,c4 = st.columns(4); c1.metric("今月 出荷", f"{om['ケース数'].apply(to_int).sum():,} cs", delta=f"{om['顧客名'].nunique()} 顧客"); c2.metric("今月 不良", f"{odf[(safe_dt_date(odf['納品予定日'])>=tm)&(odf['不良廃棄フラグ']==True)]['ケース数'].apply(to_int).sum():,} cs", delta_color="inverse"); c3.metric("荷姿チェック率", f"{int(len(odf[odf['荷姿チェック']==True])/max(len(odf),1)*100)} %"); c4.metric("欠品品目数", f"{sum(1 for v in cs.values() if v<=0)} 品目", delta_color="inverse")
@@ -4507,7 +4715,7 @@ elif pg == "⚙️ マスタ・分析":
         em = st.data_editor(em_show, num_rows="dynamic", use_container_width=True, hide_index=True,
             column_config={
                 "大カテゴリ": st.column_config.SelectboxColumn(options=[c.split(" ",1)[1] for c in CATS]),
-                "使用資材名": st.column_config.SelectboxColumn(options=pk_m["資材名"].tolist() if not pk_m.empty else []),
+                "使用資材名": st.column_config.SelectboxColumn(options=pk_m.loc[pk_m["区分"] == "資材", "資材名"].tolist() if not pk_m.empty else []),
                 "製造登録区分": st.column_config.SelectboxColumn("製造登録区分", options=["ケース","袋","甲","甲数管理"], help="ケース：ケース数で管理／袋：袋数→ケースに換算／甲：甲数→ケースに換算／甲数管理：在庫・受注・製造をすべて甲数のまま管理（資材は 甲数×甲消費数）"),
                 "入数": st.column_config.NumberColumn("入数(袋)", min_value=1, step=1, format="%d", help="区分が「袋」の場合：何袋でダンボール1箱になるか"),
                 "甲消費数": st.column_config.NumberColumn("甲消費数(枚/甲)", min_value=1, step=1, format="%d", help="区分が「甲」の場合：1甲でダンボールを何箱消費するか"),
@@ -4587,9 +4795,12 @@ elif pg == "⚙️ マスタ・分析":
             show_flash_inline()
 
     elif _mst_tab == "m3":
+        st.markdown('<div class="info-tip">💡 原料・備品もこの表の一番下の行に追加できます。<b>区分</b>・<b>単位</b>・<b>単価</b>を入力して保存してください。数量は整数で管理するため、端数が出る原料はgなど小さい単位にしてください。</div>', unsafe_allow_html=True)
         if "管理区分" not in pk_m.columns: pk_m["管理区分"] = "定期発注(自動)"
         ep = st.data_editor(pk_m.copy(), num_rows="dynamic", use_container_width=True, hide_index=True,
             column_config={
+                "区分": st.column_config.SelectboxColumn("区分", options=MAT_KINDS, default="資材"),
+                "単価": st.column_config.NumberColumn("単価(円)", min_value=0.0, step=0.01, format="%.2f", help="「単位」1つあたりの価格。例：単位がkgなら1kgの価格"),
                 "管理区分": st.column_config.SelectboxColumn("管理区分", options=["定期発注(自動)", "都度発注(受注連動)"]),
                 "初期在庫": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
                 "発注点": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
@@ -4653,7 +4864,7 @@ elif pg == "⚙️ マスタ・分析":
                     else:
                         _cat_new = st.selectbox("大カテゴリ", options=[c.split(" ",1)[1] for c in CATS], key=f"orphan_cat_{_oname}")
                         _init_new = st.number_input("初期在庫数", min_value=0, step=1, value=0, key=f"orphan_init_{_oname}")
-                        _mat_new = st.selectbox("使用資材名", options=pk_m["資材名"].tolist() if not pk_m.empty else [], index=None, placeholder="（任意・後で製品マスタから編集も可）", key=f"orphan_mat_{_oname}")
+                        _mat_new = st.selectbox("使用資材名", options=pk_m.loc[pk_m["区分"] == "資材", "資材名"].tolist() if not pk_m.empty else [], index=None, placeholder="（任意・後で製品マスタから編集も可）", key=f"orphan_mat_{_oname}")
                         if st.button(f"➕「{_oname}」を新規マスタ登録する", key=f"orphan_add_{_oname}", type="primary"):
                             _new_row = {c: "" for c in mst.columns} if not mst.empty else {}
                             _new_row.update({"製品名": _oname, "大カテゴリ": _cat_new, "初期在庫数": to_int(_init_new), "使用資材名": _mat_new or ""})
